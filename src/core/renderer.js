@@ -6,7 +6,7 @@ export async function createRenderer() {
   if (!navigator.gpu) throw new Error('webgpu');
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
   if (!adapter) throw new Error('webgpu');
-  const renderer = new THREE.WebGPURenderer({ antialias: false, powerPreference: 'high-performance' });
+  const renderer = new THREE.WebGPURenderer({ antialias: false, powerPreference: 'high-performance', trackTimestamp: FLAGS.gpuTime });
   await renderer.init();
   if (renderer.backend.isWebGPUBackend !== true) {
     renderer.dispose();

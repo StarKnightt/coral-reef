@@ -4,7 +4,9 @@ import * as THREE from 'three/webgpu';
 import { rng, clamp, smooth } from '../core/noise.js';
 import { BOMMIES, seabed, seabedNormal, reefness, pathDistance } from './layout.js';
 import * as kit from './corals.js';
+import { standBoost } from './stands.js';
 import { createCoralMaterials } from './coral-materials.js';
+import { SHADOW_LAYER } from '../core/config.js';
 
 const SPECIES = {
   staghorn: { variants: 4, material: 'branching', foot: 0.42, reach: 0.9, far: 75, tilt: 0.5,
@@ -122,8 +124,9 @@ export function createReef({ lodNear = 11, lodMid = 26, density = 1 } = {}) {
     return item;
   }
 
-  const pick = (weights, filter) => {
-    const entries = Object.entries(weights).filter(([n]) => !filter || filter(n));
+  // a kind from the recipe, favouring whichever has a stand of its own at (x, z) (stands.js)
+  const pick = (weights, filter, x, z) => {
+    const entries = Object.entries(weights).filter(([n]) => !filter || filter(n)).map(([n, w]) => [n, w * standBoost(n, x, z, 11)]);
     let total = 0;
     for (const [, w] of entries) total += w;
     let at = r() * total;
@@ -137,7 +140,7 @@ export function createReef({ lodNear = 11, lodMid = 26, density = 1 } = {}) {
     let made = 0;
     for (let i = 0; i < attempts; i++) {
       const [x, z, centrality] = sampler();
-      const name = pick(recipe, filter);
+      const name = pick(recipe, filter, x, z);
       const s = species[name];
       const scale = lo + (hi - lo) * Math.pow(r(), 1.7) * (0.65 + 0.5 * centrality);
       const foot = s.foot * scale;
@@ -234,17 +237,18 @@ export function createReef({ lodNear = 11, lodMid = 26, density = 1 } = {}) {
     for (const v of s.variants) {
       const n = v.items.length;
       if (!n) continue;
+      const casts = s.name !== 'rubble' && s.name !== 'crust' && s.name !== 'fan';
       const meshes = v.geometries.map((geometry, lod) => {
         const tint = new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3);
         const phase = new THREE.InstancedBufferAttribute(new Float32Array(n), 1);
-        tint.setUsage(THREE.DynamicDrawUsage);
-        phase.setUsage(THREE.DynamicDrawUsage);
         geometry.setAttribute('aTint', tint);
         geometry.setAttribute('aSeed', phase);
         const mesh = new THREE.InstancedMesh(geometry, material, n);
-        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        // Not DynamicDrawUsage: three's WebGPU renderer re-uploads every dynamic attribute in full on every
+        // frame, which was most of the frame. Static buffers go up only when cull() marks them changed.
         mesh.frustumCulled = false;
-        mesh.castShadow = lod < 2 && s.name !== 'rubble' && s.name !== 'crust' && s.name !== 'fan';
+        // the nearest level is drawn in full detail but does not cast: its shadow comes from a stand-in below
+        mesh.castShadow = lod === 1 && casts;
         mesh.receiveShadow = true;
         mesh.count = 0;
         mesh.visible = false;
@@ -252,7 +256,25 @@ export function createReef({ lodNear = 11, lodMid = 26, density = 1 } = {}) {
         group.add(mesh);
         return mesh;
       });
-      batches.push({ species: s, items: v.items, meshes, counts: new Int32Array(meshes.length), signature: new Float64Array(meshes.length), last: new Float64Array(meshes.length).fill(-1) });
+      // A shadow does not show the difference between a colony's full detail and its middle level, but the
+      // shadow pass pays for every triangle. So the nearest colonies cast through a copy of the middle level
+      // that only the sun's shadow camera can see.
+      let shade = null;
+      if (casts && meshes.length > 1) {
+        const geometry = v.geometries[1].clone();
+        geometry.setAttribute('aTint', new THREE.InstancedBufferAttribute(new Float32Array(n * 3), 3));
+        geometry.setAttribute('aSeed', new THREE.InstancedBufferAttribute(new Float32Array(n), 1));
+        shade = new THREE.InstancedMesh(geometry, material, n);
+        shade.frustumCulled = false;
+        shade.castShadow = true;
+        shade.receiveShadow = false;
+        shade.layers.set(SHADOW_LAYER);
+        shade.count = 0;
+        shade.visible = false;
+        shade.name = `${s.name}-shade`;
+        group.add(shade);
+      } else if (casts) meshes[0].castShadow = true;
+      batches.push({ species: s, items: v.items, meshes, shade, counts: new Int32Array(meshes.length), signature: new Float64Array(meshes.length), last: new Float64Array(meshes.length).fill(-1) });
     }
   }
 
@@ -293,16 +315,26 @@ export function createReef({ lodNear = 11, lodMid = 26, density = 1 } = {}) {
         const tint = mesh.geometry.attributes.aTint.array;
         tint[k * 3] = it.tint[0]; tint[k * 3 + 1] = it.tint[1]; tint[k * 3 + 2] = it.tint[2];
         mesh.geometry.attributes.aSeed.array[k] = it.phase;
+        if (lod === 0 && batch.shade) {
+          batch.shade.instanceMatrix.array.set(it.matrix, k * 16);
+          batch.shade.geometry.attributes.aSeed.array[k] = it.phase;
+        }
         signature[lod] += (i + 1) * 1.0000001 + (i * i) % 8191;
       }
       for (let lod = 0; lod < meshes.length; lod++) {
         const mesh = meshes[lod];
         mesh.count = counts[lod];
         mesh.visible = counts[lod] > 0;
+        if (lod === 0 && batch.shade) {
+          batch.shade.count = counts[0];
+          batch.shade.visible = counts[0] > 0;
+        }
         // upload only when the set of colonies actually changed
         if (counts[lod] === 0 || signature[lod] === batch.last[lod]) continue;
         batch.last[lod] = signature[lod];
-        for (const [attr, size] of [[mesh.instanceMatrix, 16], [mesh.geometry.attributes.aTint, 3], [mesh.geometry.attributes.aSeed, 1]]) {
+        const changed = [[mesh.instanceMatrix, 16], [mesh.geometry.attributes.aTint, 3], [mesh.geometry.attributes.aSeed, 1]];
+        if (lod === 0 && batch.shade) changed.push([batch.shade.instanceMatrix, 16], [batch.shade.geometry.attributes.aSeed, 1]);
+        for (const [attr, size] of changed) {
           attr.clearUpdateRanges();
           attr.addUpdateRange(0, counts[lod] * size);
           attr.needsUpdate = true;

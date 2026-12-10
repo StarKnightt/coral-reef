@@ -1,10 +1,51 @@
 // The map. Facing -Z from the start: the drop-off into blue water is to the west (left), the island is
 // ahead and to the right, and a loop of sand channel winds between coral bommies past each highlight.
 import * as THREE from 'three/webgpu';
-import { fbm2, smooth, clamp, mix } from '../core/noise.js';
+import { fbm2, smooth, clamp, mix, rng } from '../core/noise.js';
+import { SEED } from '../core/config.js';
+import { oceanFloor } from './bathymetry.js';
 
 export const SPAWN = { position: new THREE.Vector3(0.4, -3.15, 9), yaw: 0.02, pitch: -0.045 };
-export const ISLAND = { x: 88, z: -118, r: 50 };
+/** Middle of the home reef. */
+export const HOME = { x: -6, z: -14 };
+
+/**
+ * The home island, behind the reef. Its size and outline change with the seed; the stretch of shore that
+ * faces the reef stays where it is, so the island grows away from the reef and never over it.
+ */
+export const ISLAND = (() => {
+  const r = rng(SEED * 31 + 5);
+  const radius = Math.round(r.range(62, 88));
+  const shore = { x: 54.5, z: -81 }, away = { x: 0.67, z: -0.74 };
+  return {
+    id: 0, kind: 'home', x: shore.x + away.x * radius, z: shore.z + away.z * radius, r: radius,
+    seed: Math.floor(r() * 900) + 1, beach: r.range(10, 13), hill: r.range(2, 5), flat: 0,
+  };
+})();
+
+/**
+ * A function of the bearing round an island, charted once for each island it is asked about (CHART steps
+ * round, read linearly between them). The coast, the beach and the berm are asked for at every ground vertex,
+ * tree and footstep, and each is several noise lookups; read off the chart they are within a fraction of a
+ * millimetre of the real thing. `isle` must be one that lasts (the islands of archipelago.js).
+ */
+const CHART = 4096, TAU = Math.PI * 2;
+export function charted(fn) {
+  const charts = new WeakMap();
+  return (a, isle) => {
+    let c = charts.get(isle);
+    if (!c) {
+      c = new Float32Array(CHART + 1);
+      for (let i = 0; i <= CHART; i++) c[i] = fn((i / CHART) * TAU, isle);
+      charts.set(isle, c);
+    }
+    const u = (a / TAU - Math.floor(a / TAU)) * CHART, i = Math.min(CHART - 1, Math.floor(u));
+    return c[i] + (c[i + 1] - c[i]) * (u - i);
+  };
+}
+
+/** Distance from an island's centre to its waterline along angle a (x = cos a, z = sin a). */
+export const coastline = charted((a, isle) => isle.r * (1 + fbm2(Math.cos(a) * 1.7 + 5 + (isle.seed ?? 0), Math.sin(a) * 1.7, 3) * (isle.ragged ?? 0.42)));
 
 /** The gentle path: a closed loop, also the turtle's route. */
 export const PATH = new THREE.CatmullRomCurve3(
@@ -37,10 +78,16 @@ const gridDistance = (() => {
   return g;
 })();
 
-/** Distance in the ground plane from (x, z) to the path. */
+// the path's bounds: off the grid, the path is at least 20 m away, and every use of the distance (here and in
+// reef.js) stops changing a few metres out, so there the distance to these bounds does as well as the exact one
+const PATH_BOX = PATH_SAMPLES.reduce((b, p) => [Math.min(b[0], p.x), Math.min(b[1], p.z), Math.max(b[2], p.x), Math.max(b[3], p.z)], [1e9, 1e9, -1e9, -1e9]);
+
+/** Distance in the ground plane from (x, z) to the path (more than 20 m away: no nearer than this). */
 export function pathDistance(x, z) {
   const fx = (x - GRID.x0) / GRID.step, fz = (z - GRID.z0) / GRID.step;
-  if (fx < 0 || fz < 0 || fx >= GRID.w - 1 || fz >= GRID.h - 1) return exactPathDistance(x, z);
+  if (fx < 0 || fz < 0 || fx >= GRID.w - 1 || fz >= GRID.h - 1) {
+    return Math.hypot(Math.max(PATH_BOX[0] - x, 0, x - PATH_BOX[2]), Math.max(PATH_BOX[1] - z, 0, z - PATH_BOX[3]));
+  }
   const i = Math.floor(fx), j = Math.floor(fz);
   const u = fx - i, v = fz - j, k = j * GRID.w + i;
   const a = gridDistance[k] + (gridDistance[k + 1] - gridDistance[k]) * u;
@@ -100,9 +147,33 @@ export const BOMMIES = [
 ];
 
 const DROP_X = -34.5;
+/**
+ * Depth past which water no longer looks any deeper from above (the sea's colour, surface.js). The floor
+ * itself goes far deeper (bathymetry.js).
+ */
+export const DEEP = -30;
+
+/** Metres out to sea from the home island's waterline (negative on the island; large when far away). */
+export function offshore(x, z) {
+  const dx = x - ISLAND.x, dz = z - ISLAND.z;
+  const d = Math.hypot(dx, dz);
+  if (d > ISLAND.r * 1.5 + 45) return 999;
+  return d - coastline(Math.atan2(dz, dx), ISLAND);
+}
 
 /** Height of the sea floor (negative = under water). */
 export function seabed(x, z) {
+  // past the reef flat the floor is the open platform's between the islands (bathymetry.js), and none of the
+  // reef's own shaping shows: skip it there (much of the world's floor is asked for out here)
+  const out = Math.hypot(x + 6, z + 14);
+  const y = out >= 215 ? oceanFloor(x, z) : reefFloor(x, z, out);
+  // the sea floor climbs to the island's beach
+  const off = offshore(x, z);
+  return off < 34 ? mix(y, -0.7, 1 - smooth(2, 34, off)) : y;
+}
+
+/** The home reef's floor, `out` metres from its middle (seabed, inside 215 m). */
+function reefFloor(x, z, out) {
   let y = -6.1 + fbm2(x * 0.045, z * 0.045, 3) * 1.5 + fbm2(x * 0.16 + 40, z * 0.16, 2) * 0.28;
 
   // sand channel along the path
@@ -110,14 +181,18 @@ export function seabed(x, z) {
   y -= (1 - smooth(0.5, 4.5, pd)) * 0.45;
 
   // bommies: steep-sided rocky mounds
+  let bumps;
   for (const b of BOMMIES) {
     const dx = x - b.x, dz = z - b.z;
     const d2 = dx * dx + dz * dz;
     if (d2 > b.r * b.r * 2.6) continue;
     const rough = 1 + fbm2(x * 0.55 + b.x, z * 0.55 + b.z, 3) * 0.75;
     const t = clamp(1 - Math.sqrt(d2) / (b.r * rough));
+    if (t <= 0) continue;
     const shape = smooth(0, 0.72, t);
-    y += b.h * shape * (0.86 + 0.5 * fbm2(x * 0.9, z * 0.9, 3));
+    // the same for every bommie that reaches this point: work it out once
+    if (bumps === undefined) bumps = 0.86 + 0.5 * fbm2(x * 0.9, z * 0.9, 3);
+    y += b.h * shape * bumps;
   }
 
   // lumpy reef ground away from the channel
@@ -127,32 +202,37 @@ export function seabed(x, z) {
   // west: the reef edge and the drop into open water
   const edge = x + fbm2(z * 0.07, 3.3, 3) * 6;
   const drop = 1 - smooth(DROP_X - 17, DROP_X, edge);
-  y = mix(y, -27 + fbm2(x * 0.08, z * 0.08, 3) * 5, drop);
+  if (drop > 0) y = mix(y, -27 + fbm2(x * 0.08, z * 0.08, 3) * 5, drop);
 
   // far field flattens
-  const far = smooth(75, 130, Math.hypot(x + 6, z + 14));
-  if (drop < 0.5) y = mix(y, -6.6 + fbm2(x * 0.03, z * 0.03, 2) * 1.2, far);
-
-  // the sea floor climbs to the island's beach
-  const di = Math.hypot(x - ISLAND.x, z - ISLAND.z);
-  const shore = 1 - smooth(ISLAND.r + 2, ISLAND.r + 34, di);
-  y = mix(y, -0.7, shore);
+  const far = smooth(75, 130, out);
+  if (drop < 0.5 && far > 0) y = mix(y, -6.6 + fbm2(x * 0.03, z * 0.03, 2) * 1.2, far);
+  // and past the reef flat the floor falls away to the open platform between the islands
+  if (out > 150) y = mix(y, oceanFloor(x, z), smooth(150, 215, out));
   return y;
 }
+
+// three octaves of noise never exceed 0.875 in size, times the 2.2 m it is scaled by
+const FRINGE = 0.875 * 2.2;
 
 /** 0 = open sand, 1 = reef rock. Drives ground colour and where things grow. */
 export function reefness(x, z) {
   let r = 0;
+  // The ragged edge is one noise value shared by every bommie, and it cannot move an edge by more than
+  // FRINGE metres: bommies further off than that are skipped, and the noise is only worked out if one is near.
+  let ragged;
   for (const b of BOMMIES) {
-    const d = Math.hypot(x - b.x, z - b.z);
-    r = Math.max(r, 1 - smooth(b.r * 0.72, b.r * 1.35, d + fbm2(x * 0.7, z * 0.7, 3) * 2.2));
+    const reach = b.r * 1.35 + FRINGE;
+    const dx = x - b.x, dz = z - b.z;
+    if (dx * dx + dz * dz > reach * reach) continue;
+    if (ragged === undefined) ragged = fbm2(x * 0.7, z * 0.7, 3) * 2.2;
+    r = Math.max(r, 1 - smooth(b.r * 0.72, b.r * 1.35, Math.hypot(dx, dz) + ragged));
   }
   const pd = pathDistance(x, z);
   const patches = smooth(0.02, 0.2, fbm2(x * 0.12 + 17, z * 0.12 - 4, 4));
   r = Math.max(r, patches * smooth(2.2, 5, pd));
   r *= smooth(0.7, 2.4, pd + fbm2(x * 0.5, z * 0.5, 2) * 1.5);
-  const di = Math.hypot(x - ISLAND.x, z - ISLAND.z);
-  r *= smooth(ISLAND.r + 8, ISLAND.r + 40, di);
+  r *= smooth(8, 40, offshore(x, z));
   return clamp(r);
 }
 

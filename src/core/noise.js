@@ -39,18 +39,41 @@ function grad(h, x, y, z) {
   return ((g & 1) === 0 ? u : -u) + ((g & 2) === 0 ? v : -v);
 }
 
+// One gradient, picked by the low four bits of the hash. Written out flat because this runs tens of
+// millions of times while the world is built: a table of the sixteen directions instead of branches.
+const GX = new Float64Array([1, -1, 1, -1, 1, -1, 1, -1, 0, 0, 0, 0, 1, 0, -1, 0]);
+const GY = new Float64Array([1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1]);
+const GZ = new Float64Array([0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1]);
+
 /** Perlin noise, about -1..1. */
 export function noise3(x, y, z) {
-  const X = Math.floor(x) & 255, Y = Math.floor(y) & 255, Z = Math.floor(z) & 255;
-  x -= Math.floor(x); y -= Math.floor(y); z -= Math.floor(z);
-  const u = fade(x), v = fade(y), w = fade(z);
+  const fx = Math.floor(x), fy = Math.floor(y), fz = Math.floor(z);
+  const X = fx & 255, Y = fy & 255, Z = fz & 255;
+  x -= fx; y -= fy; z -= fz;
+  const x1 = x - 1, y1 = y - 1, z1 = z - 1;
+  const u = x * x * x * (x * (x * 6 - 15) + 10), v = y * y * y * (y * (y * 6 - 15) + 10), w = z * z * z * (z * (z * 6 - 15) + 10);
   const A = PERM[X] + Y, AA = PERM[A] + Z, AB = PERM[A + 1] + Z;
   const B = PERM[X + 1] + Y, BA = PERM[B] + Z, BB = PERM[B + 1] + Z;
-  return lerp(
-    lerp(lerp(grad(PERM[AA], x, y, z), grad(PERM[BA], x - 1, y, z), u),
-      lerp(grad(PERM[AB], x, y - 1, z), grad(PERM[BB], x - 1, y - 1, z), u), v),
-    lerp(lerp(grad(PERM[AA + 1], x, y, z - 1), grad(PERM[BA + 1], x - 1, y, z - 1), u),
-      lerp(grad(PERM[AB + 1], x, y - 1, z - 1), grad(PERM[BB + 1], x - 1, y - 1, z - 1), u), v), w);
+  let h = PERM[AA] & 15;
+  const n000 = GX[h] * x + GY[h] * y + GZ[h] * z;
+  h = PERM[BA] & 15;
+  const n100 = GX[h] * x1 + GY[h] * y + GZ[h] * z;
+  h = PERM[AB] & 15;
+  const n010 = GX[h] * x + GY[h] * y1 + GZ[h] * z;
+  h = PERM[BB] & 15;
+  const n110 = GX[h] * x1 + GY[h] * y1 + GZ[h] * z;
+  h = PERM[AA + 1] & 15;
+  const n001 = GX[h] * x + GY[h] * y + GZ[h] * z1;
+  h = PERM[BA + 1] & 15;
+  const n101 = GX[h] * x1 + GY[h] * y + GZ[h] * z1;
+  h = PERM[AB + 1] & 15;
+  const n011 = GX[h] * x + GY[h] * y1 + GZ[h] * z1;
+  h = PERM[BB + 1] & 15;
+  const n111 = GX[h] * x1 + GY[h] * y1 + GZ[h] * z1;
+  const a = n000 + (n100 - n000) * u, b = n010 + (n110 - n010) * u;
+  const c = n001 + (n101 - n001) * u, d = n011 + (n111 - n011) * u;
+  const lo = a + (b - a) * v, hi = c + (d - c) * v;
+  return lo + (hi - lo) * w;
 }
 
 export const noise2 = (x, y) => noise3(x, y, 0.37);

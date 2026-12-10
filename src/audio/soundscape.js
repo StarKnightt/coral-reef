@@ -1,325 +1,204 @@
-// Every sound is synthesized here. The same graph runs live (AudioContext) and for the recorded clip
-// (OfflineAudioContext): callers give explicit times, so a flythrough renders the same way twice.
-import { rng, clamp } from '../core/noise.js';
+// Every sound is synthesised here; there are no audio files. The same graph runs live (AudioContext) and
+// offline (OfflineAudioContext: the film's soundtrack, scripts/audio.mjs): callers give explicit times, so a
+// scene renders the same way twice.
+//
+//   const sound = createSoundscape(ctx, { seed, tier })
+//   sound.update(t, scene)        where you are and the weather, at audio time t (fields: see live.js)
+//   sound.schedule(until)         music, breakers, insects, birds, slaps… queued up to audio time `until`
+//   sound.events.step(t, ground, hard, { wet, depth }) / landed / breach / surface / splashdown / dive /
+//                breath / stroke / crunch / tern / bird / board / thunder(t, { distance, pan, intensity })
+//                torch / regulator / abyssCall / abyssClick / abyssNear / abyssSnap / abyssWindup / abyssStrike /
+//                abyssHit / abyssRecoil / abyssBlackout / wake (the deep: abyss-sound.js)
+//   sound.setLevel('music' | 'effects' | 'master', 0..1), sound.levels, sound.setMuted(bool)
+//   sound.stats()                 node counts (permanent, live one-shots, beds running), the music's state
+//   sound.setState(t, under, speed, smooth, woodsIn, boat)   the older, simpler call (the film uses it)
+//
+// Layout: dsp.js (material made once), graph.js (bookkeeping), mixer.js (buses, reverbs, limiter),
+// instruments.js + music.js (the score), ambience.js (places), weather-sound.js (rain, wind, thunder),
+// foley.js (what you do), live.js (the game → a scene, every frame).
+import { rng } from '../core/noise.js';
+import { createGraph } from './graph.js';
+import { createMixer } from './mixer.js';
+import { noise, scatter, waves, clamp, smoothstep } from './dsp.js';
+import { createInstruments } from './instruments.js';
+import { createMusic } from './music.js';
+import { createAmbience } from './ambience.js';
+import { createWeatherSound } from './weather-sound.js';
+import { createFoley } from './foley.js';
+import { createAbyssSound } from './abyss-sound.js';
 
-const NOTE = (n) => 440 * Math.pow(2, (n - 69) / 12);
-// a slow, bright progression in D: Dmaj9, Bm11, Gmaj9(#11), Asus add6
-const CHORDS = [
-  [50, 57, 61, 64, 66],
-  [47, 54, 57, 62, 64],
-  [43, 54, 57, 59, 61],
-  [45, 52, 59, 62, 66],
-];
-const CHORD_LENGTH = 9.6;
-const MELODY = [74, 76, 78, 81, 83, 86, 88]; // D major pentatonic
+/** The weather when there is none to read: a fair day with a light trade wind. */
+export const CALM = Object.freeze({ rain: 0, cloud: 0.15, storm: 0, wet: 0, sea: 0.1, wind: 3.5, windLocal: 3.5, gust: 0.5, gustiness: 0.3, windPan: 0 });
+const WX = Object.keys(CALM);
 
-export function createSoundscape(ctx, { seed = 4 } = {}) {
-  const r = rng(seed);
-  const rate = ctx.sampleRate;
+/** Fills a scene's missing fields so every part can read it without checking. */
+function complete(s, out) {
+  out.under = clamp(s.under ?? 0);
+  out.depth = Math.max(0, s.depth ?? 0);
+  out.speed = Math.max(0, s.speed ?? 0);
+  out.state = s.state ?? (out.under ? 'under' : 'float');
+  out.reef = clamp(s.reef ?? 0); out.deep = clamp(s.deep ?? 0);
+  out.shore = s.shore ?? 400; out.shorePan = s.shorePan ?? 0;
+  out.land = clamp(s.land ?? 0); out.woods = clamp(s.woods ?? 0); out.open = clamp(s.open ?? 0);
+  out.mountain = clamp(s.mountain ?? 0); out.altitude = s.altitude ?? 0; out.kind = s.kind ?? null;
+  out.ground = s.ground ?? 'sand'; out.wading = clamp(s.wading ?? 0);
+  out.boat = clamp(s.boat ?? 0); out.boatSpeed = Math.max(0, s.boatSpeed ?? 0); out.boatLoad = clamp(s.boatLoad ?? 0);
+  out.boatDist = s.boatDist ?? 1e4; out.boatPan = s.boatPan ?? 0; out.boatRunning = clamp(s.boatRunning ?? 0);
+  // the deep: how far into the dark (0..1), what is out there with you, and how it is going
+  out.abyss = clamp(s.abyss ?? 0); out.threat = clamp(s.threat ?? 0); out.heart = clamp(s.heart ?? 0);
+  out.hurt = clamp(s.hurt ?? 0); out.black = clamp(s.black ?? 0);
+  out.creatureDist = s.creatureDist ?? 1e4; out.creaturePan = s.creaturePan ?? 0;
+  const w = (out.weather ??= {});
+  for (const k of WX) { const v = s.weather?.[k]; w[k] = typeof v === 'number' && Number.isFinite(v) ? v : CALM[k]; }
+  return out;
+}
 
-  // ---------- buses ----------
-  const master = ctx.createGain();
-  master.gain.value = 0.9;
-  const limiter = ctx.createDynamicsCompressor();
-  limiter.threshold.value = -9;
-  limiter.knee.value = 8;
-  limiter.ratio.value = 6;
-  limiter.attack.value = 0.004;
-  limiter.release.value = 0.22;
-  master.connect(limiter).connect(ctx.destination);
-
-  const gain = (value, to = master) => {
-    const g = ctx.createGain();
-    g.gain.value = value;
-    g.connect(to);
-    return g;
-  };
-  const filter = (type, frequency, to, q = 0.7) => {
-    const f = ctx.createBiquadFilter();
-    f.type = type;
-    f.frequency.value = frequency;
-    f.Q.value = q;
-    f.connect(to);
-    return f;
-  };
-
-  // a long soft room made of decaying noise
-  const reverb = ctx.createConvolver();
-  const tail = ctx.createBuffer(2, Math.floor(rate * 3.2), rate);
-  for (let c = 0; c < 2; c++) {
-    const d = tail.getChannelData(c);
-    let low = 0;
-    for (let i = 0; i < d.length; i++) {
-      const t = i / d.length;
-      low += ((r() * 2 - 1) - low) * (0.55 - 0.4 * t);
-      d[i] = low * Math.pow(1 - t, 3.1);
-    }
-  }
-  reverb.buffer = tail;
-  reverb.connect(gain(0.55));
-
-  const underBus = gain(1);
-  const airBus = gain(0);
-  const musicBus = gain(0.8);
-  const musicTone = filter('lowpass', 3400, musicBus);
-  const musicSend = gain(0.9, reverb);
-  musicTone.connect(musicSend);
-  const fx = gain(1);
-  const fxSend = gain(0.35, reverb);
-  fx.connect(fxSend);
-
-  // ---------- noise sources ----------
-  function noiseBuffer(seconds, colour) {
-    const b = ctx.createBuffer(2, Math.floor(rate * seconds), rate);
-    for (let c = 0; c < 2; c++) {
-      const d = b.getChannelData(c);
-      let last = 0, p0 = 0, p1 = 0, p2 = 0;
-      for (let i = 0; i < d.length; i++) {
-        const w = r() * 2 - 1;
-        if (colour === 'brown') {
-          last = (last + 0.02 * w) / 1.02;
-          d[i] = last * 3.5;
-        } else if (colour === 'pink') {
-          p0 = 0.99765 * p0 + w * 0.099046;
-          p1 = 0.963 * p1 + w * 0.2965164;
-          p2 = 0.57 * p2 + w * 1.0526913;
-          d[i] = (p0 + p1 + p2 + w * 0.1848) * 0.18;
-        } else d[i] = w;
-      }
-      // crossfade the ends so the loop has no click
-      const n = Math.floor(rate * 0.25);
+export function createSoundscape(ctx, { seed = 4, tier = 2, output = null, log = false, tonic = null } = {}) {
+  const t0 = performance.now();
+  tier = Math.max(0, Math.min(2, Math.round(tier)));
+  const g = createGraph(ctx);
+  const R = (k) => rng(((seed >>> 0) * 7919 + k * 104729) >>> 0);
+  const mix = createMixer(g, { tier, r: R(1), output });
+  const W = waves(ctx);
+  const rb = R(2);
+  const B = {
+    white: noise(ctx, 4.1, 'white', rb),
+    pink: noise(ctx, 6.7, 'pink', rb),
+    brown: noise(ctx, 9.3, 'brown', rb),
+    // snapping shrimp, and dry fronds clattering: sparse sharp clicks
+    // (fewer of them, none much louder than the rest, and each eased in over a few samples: thick, hard-edged
+    // and with the odd one five times the others, they were a crackle like a bad cable, not a reef)
+    crackle: scatter(ctx, 7.3, 60, (d, r) => {
+      const a = 0.1 + 0.4 * Math.pow(r(), 2.5), dec = 5 + r() * 16;
+      for (let i = 0; i < 110; i++) d[i] = (r() * 2 - 1) * a * Math.exp(-i / dec) * Math.min(1, i / 6);
+      return 110;
+    }, rb, { peak: 0.9, spread: 0.9 }),
+    // water at your ears: small round drips and gurgles, each a short rising blip, not a click
+    drips: scatter(ctx, 8.9, 9, (d, r) => {
+      const sr = ctx.sampleRate, n = Math.round(sr * (0.012 + 0.03 * r()));
+      const f0 = 700 + 1900 * r() * r(), rise = 1 + 0.6 * r(), a = 0.12 + 0.3 * r();
+      let ph = 0;
       for (let i = 0; i < n; i++) {
-        const k = i / n;
-        d[i] = d[i] * k + d[d.length - n + i] * (1 - k);
+        const t = i / n;
+        ph += (2 * Math.PI * f0 * (1 + (rise - 1) * t)) / sr;
+        d[i] = Math.sin(ph) * a * Math.sin(Math.PI * t) ** 2;
       }
-    }
-    return b;
-  }
-  const white = noiseBuffer(3, 'white');
-  const pink = noiseBuffer(7, 'pink');
-  const brown = noiseBuffer(8, 'brown');
-
-  const loop = (buffer, to, offset = 0) => {
-    const s = ctx.createBufferSource();
-    s.buffer = buffer;
-    s.loop = true;
-    s.loopStart = 0.25;
-    s.loopEnd = buffer.duration;
-    s.connect(to);
-    s.start(0, offset);
-    return s;
+      return n;
+    }, rb, { peak: 0.9, spread: 0.8 }),
   };
-  const lfo = (frequency, depth, param) => {
-    const o = ctx.createOscillator();
-    o.frequency.value = frequency;
-    const g = ctx.createGain();
-    g.gain.value = depth;
-    o.connect(g).connect(param);
-    o.start(0);
+  W.noise = B.white;
+
+  // the scene over time: what every scheduler reads at the moment it schedules for
+  const timeline = [];
+  const sceneAt = (t) => {
+    let lo = 0, hi = timeline.length - 1;
+    if (hi < 0) return null;
+    if (t < timeline[0].t) return timeline[0].s;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (timeline[mid].t <= t) lo = mid; else hi = mid - 1; }
+    return timeline[lo].s;
   };
+  const musicLog = log ? [] : null;
+  const ins = createInstruments(g, mix, W, { tier, r: R(3) });
+  const music = createMusic({ ins, r: R(4), sceneAt, tier, log: musicLog, tonic });
+  const amb = createAmbience(g, mix, B, W, { r: R(5), tier });
+  const wx = createWeatherSound(g, mix, B, W, { r: R(6), tier });
+  const fx = createFoley(g, mix, B, W, { r: R(7), tier });
+  const abyss = createAbyssSound(g, mix, B, W, { r: R(8), tier });
 
-  // under water: a deep hush, slow moving water, and the crackle of snapping shrimp
-  loop(brown, filter('lowpass', 260, gain(0.2, underBus)));
-  const flow = gain(0.09, underBus);
-  const flowBand = filter('bandpass', 420, flow, 0.9);
-  loop(pink, flowBand, 1.3);
-  lfo(0.087, 160, flowBand.frequency);
-  lfo(0.131, 0.045, flow.gain);
+  const now = complete({}, {});
+  let lastT = null, tension = 0, recordAt = -1, lastKey = '';
 
-  const crackle = ctx.createBuffer(2, rate * 9, rate);
-  for (let c = 0; c < 2; c++) {
-    const d = crackle.getChannelData(c);
-    for (let k = 0; k < 520; k++) {
-      const at = Math.floor(r() * (d.length - 200));
-      const a = Math.pow(r(), 4) * 0.9 + 0.04;
-      const decay = 6 + r() * 30;
-      for (let i = 0; i < 150; i++) d[at + i] += (r() * 2 - 1) * a * Math.exp(-i / decay);
-    }
-  }
-  loop(crackle, filter('highpass', 2600, gain(0.11, underBus)));
-
-  // the sound of your own swimming rises with your speed
-  const swim = gain(0, underBus);
-  loop(pink, filter('lowpass', 720, swim), 3.1);
-
-  // above: the lap of a calm sea and a light breeze
-  const lap = gain(0.14, airBus);
-  const lapBand = filter('bandpass', 760, lap, 0.6);
-  loop(pink, lapBand, 0.4);
-  lfo(0.19, 0.09, lap.gain);
-  lfo(0.27, 330, lapBand.frequency);
-  const slap = gain(0.05, airBus);
-  loop(white, filter('bandpass', 2400, slap, 1.2), 0.9);
-  lfo(0.43, 0.045, slap.gain);
-  loop(brown, filter('lowpass', 520, gain(0.18, airBus)), 2);
-
-  // ---------- one-shots ----------
-  function burst(t, { buffer = white, type = 'bandpass', from = 1000, to = from, q = 0.8, level = 0.3, attack = 0.005, length = 0.3, dest = fx, pan = 0 }) {
-    const s = ctx.createBufferSource();
-    s.buffer = buffer;
-    const f = ctx.createBiquadFilter();
-    f.type = type;
-    f.Q.value = q;
-    f.frequency.setValueAtTime(from, t);
-    f.frequency.exponentialRampToValueAtTime(Math.max(30, to), t + length);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(level, t + attack);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + length);
-    const p = ctx.createStereoPanner();
-    p.pan.value = pan;
-    s.connect(f).connect(g).connect(p).connect(dest);
-    s.start(t, r() * Math.max(0.1, buffer.duration - length - 0.1));
-    s.stop(t + length + 0.05);
-  }
-
-  /** A single bubble: a tiny resonance whose pitch climbs as it breaks away. */
-  function blip(t, frequency, level, { length = 0.06, rise = 1.7, dest = fx, pan = 0 } = {}) {
-    const o = ctx.createOscillator();
-    o.frequency.setValueAtTime(frequency, t);
-    o.frequency.exponentialRampToValueAtTime(frequency * rise, t + length);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(level, t + length * 0.15);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + length);
-    const p = ctx.createStereoPanner();
-    p.pan.value = pan;
-    o.connect(g).connect(p).connect(dest);
-    o.start(t);
-    o.stop(t + length + 0.02);
-  }
-
-  const bubbles = (t, count, span, level) => {
-    for (let i = 0; i < count; i++) {
-      blip(t + Math.pow(r(), 1.3) * span, 260 + Math.pow(r(), 2) * 1100, level * (0.3 + r() * 0.7), { length: 0.03 + r() * 0.07, pan: r() * 1.2 - 0.6 });
+  // material made after start a piece a frame (reverbs, then footstep and splash banks, then rain), so that
+  // neither the gesture that starts the sound nor the first footstep or shower stalls a frame making it
+  const tasks = [...mix.tasks, ...fx.tasks, ...wx.tasks], warm = { slices: 0, worst: 0, total: 0, worstIn: '' };
+  const work = (budget) => {
+    const start = performance.now();
+    while (tasks.length) {
+      const a = performance.now();
+      const name = tasks[0].name;
+      if (!tasks[0].step()) tasks.shift();
+      const ms = performance.now() - a;
+      warm.slices++; warm.total += ms;
+      if (ms > warm.worst) { warm.worst = ms; warm.worstIn = name; }
+      if (performance.now() - start > budget) break;
     }
   };
+
+  function update(t, s) {
+    if (tasks.length) work(3);
+    const dt = lastT === null ? 0 : clamp(t - lastT, 0, 0.5);
+    lastT = t;
+    complete(s ?? {}, now);
+    const w = now.weather;
+    // a storm's tension builds and ebbs over several seconds, ahead of the rain
+    const want = clamp(w.storm * 0.8 + smoothstep(0.6, 0.97, w.cloud) * 0.22 + w.rain * 0.18 + (s?.tension ?? 0));
+    tension += (want - tension) * (1 - Math.exp(-dt / (want > tension ? 6 : 10)));
+    now.tension = tension;
+    mix.setMedium(t, now.under, now.depth);
+    amb.update(t, now);
+    abyss.update(t, now);
+    wx.update(t, now, dt);
+    const valley = now.land * now.mountain * (1 - now.woods * 0.6);
+    mix.setValley(t, valley * 0.5);
+    fx.setValley(valley);
+    // keep a copy for the schedulers, a few times a second or whenever the place changes
+    const key = `${now.under > 0.5}|${now.state}|${now.land}|${now.boat > 0.5}`;
+    if (t - recordAt >= 0.1 || key !== lastKey) {
+      recordAt = t; lastKey = key;
+      const copy = { ...now, weather: { ...w } };
+      if (timeline.length && timeline[timeline.length - 1].t >= t) timeline[timeline.length - 1] = { t, s: copy };
+      else timeline.push({ t, s: copy });
+    }
+  }
 
   const events = {
-    breach(t, strength = 1) {
-      burst(t, { type: 'bandpass', from: 500, to: 3200, q: 0.5, level: 0.5 * strength, attack: 0.03, length: 0.75 });
-      burst(t + 0.03, { type: 'highpass', from: 2500, to: 5200, level: 0.22 * strength, attack: 0.05, length: 1.1 });
-      burst(t, { buffer: brown, type: 'lowpass', from: 600, to: 120, level: 0.5, length: 0.5 });
-      // drops raining back down
-      for (let i = 0; i < 38; i++) blip(t + 0.25 + Math.pow(r(), 0.8) * 1.5, 900 + r() * 2600, 0.035 * (0.3 + r()), { length: 0.015 + r() * 0.03, rise: 1.25, pan: r() * 1.6 - 0.8 });
-    },
-    surface(t) {
-      burst(t, { from: 700, to: 2100, level: 0.18, attack: 0.04, length: 0.5 });
-      bubbles(t, 8, 0.25, 0.05);
-    },
-    splashdown(t, strength = 1) {
-      burst(t, { from: 2600, to: 600, q: 0.5, level: 0.38 * clamp(strength, 0.3, 1), attack: 0.01, length: 0.55 });
-      burst(t, { buffer: brown, type: 'lowpass', from: 420, to: 90, level: 0.45, length: 0.45 });
-    },
-    dive(t) {
-      burst(t, { buffer: brown, type: 'lowpass', from: 900, to: 90, level: 0.8, attack: 0.02, length: 0.9 });
-      burst(t, { type: 'lowpass', from: 3500, to: 250, level: 0.26, attack: 0.02, length: 0.7 });
-      bubbles(t + 0.08, 60, 1.3, 0.07);
-    },
-    breath(t) {
-      bubbles(t, 26, 0.9, 0.055);
-      burst(t, { buffer: pink, type: 'lowpass', from: 900, to: 300, level: 0.1, attack: 0.25, length: 1.0 });
-    },
-    stroke(t, strength = 1) {
-      burst(t, { buffer: pink, type: 'bandpass', from: 260, to: 620, q: 0.7, level: 0.07 * strength, attack: 0.22, length: 0.62, pan: r() * 0.4 - 0.2 });
-    },
-    crunch(t, strength = 1, pan = 0) {
-      for (let i = 0; i < 4; i++) burst(t + i * 0.028 + r() * 0.012, { from: 1900 + r() * 1800, q: 3, level: 0.2 * strength, attack: 0.002, length: 0.03 + r() * 0.025, pan });
-    },
-    tern(t, pan = 0) {
-      for (let i = 0; i < 2 + (r() < 0.5 ? 1 : 0); i++) {
-        const o = ctx.createOscillator();
-        o.type = 'sawtooth';
-        const at = t + i * 0.19;
-        o.frequency.setValueAtTime(2500, at);
-        o.frequency.linearRampToValueAtTime(2050, at + 0.13);
-        const g = ctx.createGain();
-        g.gain.setValueAtTime(0.0001, at);
-        g.gain.exponentialRampToValueAtTime(0.02, at + 0.02);
-        g.gain.exponentialRampToValueAtTime(0.0001, at + 0.14);
-        const f = ctx.createBiquadFilter();
-        f.type = 'bandpass';
-        f.frequency.value = 2600;
-        f.Q.value = 3;
-        const p = ctx.createStereoPanner();
-        p.pan.value = pan;
-        o.connect(f).connect(g).connect(p).connect(airBus);
-        o.start(at);
-        o.stop(at + 0.16);
-      }
-    },
+    ...fx.events,
+    ...abyss.events,
+    thunder(t, data = {}) { return wx.thunder(t, data, now.under); },
   };
 
-  // ---------- music ----------
-  function voice(t, midi, length, level, attack, type = 'triangle') {
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.linearRampToValueAtTime(level, t + attack);
-    g.gain.setValueAtTime(level, t + length - attack);
-    g.gain.linearRampToValueAtTime(0.0001, t + length + 1.2);
-    g.connect(musicTone);
-    for (const detune of [-5, 6]) {
-      const o = ctx.createOscillator();
-      o.type = type;
-      o.frequency.value = NOTE(midi);
-      o.detune.value = detune;
-      o.connect(g);
-      o.start(t);
-      o.stop(t + length + 1.3);
-    }
-  }
-  function pluck(t, midi, level, pan) {
-    const p = ctx.createStereoPanner();
-    p.pan.value = pan;
-    p.connect(musicTone);
-    for (const [harmonic, amount, decay] of [[1, 1, 2.2], [2.01, 0.24, 0.9], [3.0, 0.07, 0.45]]) {
-      const o = ctx.createOscillator();
-      o.frequency.value = NOTE(midi) * harmonic;
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.exponentialRampToValueAtTime(level * amount, t + 0.012);
-      g.gain.exponentialRampToValueAtTime(0.0001, t + decay);
-      o.connect(g).connect(p);
-      o.start(t);
-      o.stop(t + decay + 0.05);
-    }
-  }
-
-  let chordAt = 0.05, chordIndex = 0, noteAt = 2.4, last = 2;
-  let ternAt = 3;
-
+  const startMs = performance.now() - t0;
   return {
     ctx,
     events,
-    /** Queue music (and the odd bird) up to time `until`. */
+    update,
+    get scene() { return now; },
     schedule(until) {
-      while (chordAt < until) {
-        const chord = CHORDS[chordIndex++ % CHORDS.length];
-        chord.forEach((n, i) => voice(chordAt + i * 0.09, n, CHORD_LENGTH, i === 0 ? 0.04 : 0.019, 3.2, i === 0 ? 'sine' : 'triangle'));
-        chordAt += CHORD_LENGTH;
-      }
-      while (noteAt < until) {
-        if (r() < 0.55) {
-          last = clamp(last + r.int(-2, 2), 0, MELODY.length - 1);
-          pluck(noteAt, MELODY[last], 0.026 + r() * 0.018, r() * 1.2 - 0.6);
-          if (r() < 0.22) pluck(noteAt + 0.3, MELODY[(last + 2) % MELODY.length], 0.016, r() * 1.2 - 0.6);
-        }
-        noteAt += [0.6, 1.2, 1.2, 1.8, 2.4][r.int(0, 4)];
-      }
-      while (ternAt < until) {
-        events.tern(ternAt, r() * 1.6 - 0.8);
-        ternAt += 4 + r() * 9;
-      }
+      // a long way ahead is a recording made in one go (the tour film): everything is needed now
+      if (until - ctx.currentTime > 10) work(Infinity);
+      if (!timeline.length) update(ctx.currentTime, {});
+      music.schedule(until);
+      amb.schedule(until, sceneAt);
+      abyss.schedule(until, sceneAt);
+      // forget the scene long gone, keeping the one in force
+      let drop = 0;
+      while (drop < timeline.length - 1 && timeline[drop + 1].t < until - 8) drop++;
+      if (drop) timeline.splice(0, drop);
     },
-    /** `under`: 1 below the surface, 0 above. `speed` in m/s. */
-    setState(t, under, speed = 0, smooth = 0.06) {
-      underBus.gain.setTargetAtTime(under, t, smooth);
-      airBus.gain.setTargetAtTime(1 - under, t, smooth);
-      musicTone.frequency.setTargetAtTime(under > 0.5 ? 2800 : 7000, t, 0.4);
-      swim.gain.setTargetAtTime(clamp(speed / 3.4) * 0.3 * under, t, 0.25);
+    /** The older call: under 0/1, your speed, how far in under the trees (0..1), the boat's speed or -1. */
+    setState(t, under, speed = 0, smooth = 0.06, woodsIn = 0, boat = -1) {
+      void smooth;
+      update(t, {
+        under, depth: under ? 2.5 : 0, speed, state: boat >= 0 ? 'boat' : woodsIn > 0 ? 'land' : under ? 'under' : 'float',
+        land: woodsIn > 0 && boat < 0 ? 1 : 0, woods: woodsIn, boat: boat >= 0 ? 1 : 0, boatSpeed: Math.max(0, boat),
+        reef: 1, deep: 0, shore: woodsIn > 0 ? 25 : 70, kind: 'home', ground: woodsIn > 0.25 ? 'leaves' : 'sand',
+      });
     },
-    setMuted(muted) {
-      master.gain.setTargetAtTime(muted ? 0 : 0.9, ctx.currentTime, 0.08);
+    setMuted(m) { mix.setMuted(m, ctx.currentTime); },
+    setLevel(name, v) { mix.setLevel(name, v, ctx.currentTime); },
+    get levels() { return mix.levels; },
+    /** For the tests: where the mix can be tapped (pre-limiter music and world stems). */
+    taps: mix.taps,
+    music: {
+      get palette() { return music.palette; },
+      get phase() { return music.phase; },
+      get key() { return music.key; },
+      get bar() { return music.bar; },
+      weights: music.weights,
+      log: musicLog,
+    },
+    stats() {
+      return { ...g.stats, tier, timeline: timeline.length, startMs, warmup: { left: tasks.length, ...warm }, palette: music.palette, phase: music.phase, ...music.key };
     },
   };
 }

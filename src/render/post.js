@@ -8,6 +8,8 @@ import {
 } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { uniforms } from './optics.js';
+import { D, LAYERS } from './depth-light.js';
+import { WS } from '../world/weather-uniforms.js';
 import { detailTexture, detailSlopeTexture } from './surface-detail.js';
 
 export function createPost({ renderer, scene, camera, causticTexture, beamSteps = 28, samples = 4, show = null }) {
@@ -21,7 +23,18 @@ export function createPost({ renderer, scene, camera, causticTexture, beamSteps 
   const cameraWorld = uniform(new THREE.Matrix4());
   const eye = uniform(new THREE.Vector3());
   const beamStrength = uniform(1);
+  // what is used: the above, less under cloud and in rain (set in render())
+  const beamGate = uniform(1);
+  // the eye opening up under a dark sky, so a storm is dim but still readable
+  const exposure = uniform(1);
+  // being hit in the dark: the edges of sight closing in, dark red; and blacking out altogether
+  const hurt = uniform(0), black = uniform(0);
+  // a blow: the view jolts and judders (0..1), in screen space so it never fights the swimmer's own camera
+  const shake = uniform(0);
+  // something lunging at you out of the dark: the view smears outward from the middle (0..1)
+  const blur = uniform(0);
   const detail = detailTexture();
+  const torchSteps = Math.max(8, Math.round(beamSteps * 0.6));
 
   const MAX_DIST = 30;
   const beamNode = Fn(() => {
@@ -37,7 +50,7 @@ export function createPost({ renderer, scene, camera, causticTexture, beamSteps 
     const t = uniforms.time;
     const sum = float(0).toVar();
     // no march at all when the eye is out of the water
-    If(beamStrength.greaterThan(0.001), () => {
+    If(beamGate.greaterThan(0.001), () => {
       Loop(beamSteps, ({ i }) => {
         const s = float(i).add(jitter).mul(step);
         const p = eye.add(dir.mul(s));
@@ -55,7 +68,27 @@ export function createPost({ renderer, scene, camera, causticTexture, beamSteps 
     const mu = dot(dir, uniforms.sunDirWater);
     const g = 0.55;
     const phase = float(1 - g * g).div(pow(float(1 + g * g).sub(mu.mul(2 * g)), 1.5)).mul(0.24).add(0.1);
-    return vec4(sum.mul(phase), 0, 0, 1);
+    // the torch's beam in the water: what the water (and a haze layer, more so) sends back along the look
+    const torch = float(0).toVar();
+    If(D.torch.greaterThan(0.002), () => {
+      const reachT = min(dist, 24);
+      const stepT = reachT.div(torchSteps);
+      Loop(torchSteps, ({ i }) => {
+        const s = float(i).add(jitter).mul(stepT);
+        const p = eye.add(dir.mul(s));
+        const v = p.sub(D.torchPos);
+        const r2 = dot(v, v).max(0.02);
+        const r = r2.sqrt();
+        const c = dot(v.div(r), D.torchDir);
+        // (the cone as the torch throws it on surfaces, depth-light.js, without the spill)
+        const cone = smoothstep(0.93, 0.99, c).mul(0.5).add(smoothstep(0.87, 0.915, c).mul(0.42));
+        let dens = float(1);
+        for (const L of LAYERS) dens = dens.add(smoothstep(L.half * 1.3, L.half * 0.4, abs(p.y.add(L.depth))).mul(1.2));
+        // (the water right at the lens adds little: a faint beam, never a fog over what it lights)
+        torch.addAssign(cone.mul(exp(r.add(s).mul(-0.07))).mul(dens).div(r2.add(1.5)).mul(stepT));
+      });
+    });
+    return vec4(sum.mul(phase), torch, 0, 1);
   })();
 
   const beams = rtt(beamNode);
@@ -102,16 +135,28 @@ export function createPost({ renderer, scene, camera, causticTexture, beamSteps 
 
   const composite = Fn(() => {
     const water = lens();
-    const st = uv().add(water.xy);
+    // (a shake: a jolt that rattles, zoomed in a hair so the frame's edge never shows)
+    const jolt = vec2(fract(uniforms.time.mul(23.7)).sub(0.5), fract(uniforms.time.mul(17.3).add(0.4)).sub(0.5)).mul(shake.mul(shake).mul(0.045));
+    const st = uv().sub(0.5).mul(float(1).sub(shake.mul(0.05))).add(0.5).add(jolt).add(water.xy);
     // a small tent blur removes the march jitter without smearing the shafts
-    let b = beams.sample(st).r.mul(4);
+    let bt = beams.sample(st).rg.mul(4);
     for (const [x, y, w] of [[1.5, 0, 2], [-1.5, 0, 2], [0, 1.5, 2], [0, -1.5, 2], [1.5, 1.5, 1], [-1.5, 1.5, 1], [1.5, -1.5, 1], [-1.5, -1.5, 1]]) {
-      b = b.add(beams.sample(st.add(beamTexel.mul(vec2(x, y)))).r.mul(w));
+      bt = bt.add(beams.sample(st.add(beamTexel.mul(vec2(x, y)))).rg.mul(w));
     }
-    b = b.div(16);
-    const base = color.sample(st);
-    const light = vec3(0.55, 0.93, 0.95).mul(b).mul(0.13).mul(beamStrength);
-    return vec4(base.rgb.add(light).mul(float(1).sub(water.w.mul(0.22))).add(water.z), base.a);
+    bt = bt.div(16);
+    const b = bt.x;
+    // passing through a layer where the temperature changes, the view wavers as through heat
+    const st2 = st.add(texture(slopeTex, st.mul(vec2(3.1, 2.3)).add(vec2(uniforms.time.mul(0.05), uniforms.time.mul(-0.07)))).level(float(1.5)).rg.sub(0.5).mul(D.shimmer.mul(0.007)));
+    const base = color.sample(st2).toVar();
+    // (a few taps toward the middle: paid for only while it lasts)
+    If(blur.greaterThan(0.01), () => {
+      const k = st2.sub(0.5).mul(blur.mul(-0.04));
+      base.addAssign(color.sample(st2.add(k.mul(0.33))).level(0).add(color.sample(st2.add(k.mul(0.66))).level(0)).add(color.sample(st2.add(k)).level(0)));
+      base.mulAssign(0.25);
+    });
+    const light = vec3(0.55, 0.93, 0.95).mul(b).mul(0.13).mul(beamGate);
+    const beam = vec3(0.86, 0.86, 0.8).mul(bt.y).mul(D.torch).mul(0.008);
+    return vec4(base.rgb.add(light).add(beam).mul(float(1).sub(water.w.mul(0.22))).add(water.z).mul(exposure).mul(D.adapt), base.a);
   })();
 
   const lit = rtt(composite);
@@ -124,6 +169,16 @@ export function createPost({ renderer, scene, camera, causticTexture, beamSteps 
     const c = mapped.rgb.toVar();
     c.assign(c.sub(0.5).mul(contrast).add(0.5));
     c.assign(mix(vec3(luminance(c)), c, saturation));
+    // hurt: sight closes in from the edges, darkened and reddened, with a pulse; black: gone
+    If(hurt.add(black).greaterThan(0.001), () => {
+      const q = uv().sub(0.5).mul(vec2(1.6, 1.25));
+      const ragged = texture(slopeTex, uv().mul(vec2(2.2, 1.6))).level(float(2)).r.sub(0.5).mul(0.25);
+      const r = length(q).add(ragged);
+      // (not so far in that what has you is lost in it: the middle half of the view stays clear)
+      const edge = smoothstep(mix(float(0.95), float(0.5), hurt), mix(float(1.3), float(1.05), hurt), r);
+      c.assign(mix(c, c.mul(vec3(0.5, 0.05, 0.04)).add(vec3(0.045, 0, 0.002)), edge.mul(hurt.min(1)).mul(0.88)));
+      c.assign(c.mul(float(1).sub(black)));
+    });
     return vec4(c.max(0), 1);
   })();
 
@@ -139,11 +194,25 @@ export function createPost({ renderer, scene, camera, causticTexture, beamSteps 
     scenePass,
     bloom: glow,
     beamStrength,
+    exposure,
+    hurt,
+    shake,
+    blur,
+    black,
     wetness,
     wetTime,
     saturation,
     contrast,
     render() {
+      // (and none past 40 m: no sunbeam reaches that far, and the march is skipped)
+      const deep = Math.min(1, Math.max(0, (D.depth.value - 22) / 18));
+      beamGate.value = beamStrength.value * Math.pow(WS.sunVis, 1.5) * (1 - 0.8 * Math.min(1, WS.rain * 1.5)) * (1 - deep * deep * (3 - 2 * deep));
+      const level = 0.35 * WS.sunVis + 0.65 * WS.skyLight;
+      // (fading out with depth: down where no sky reaches, day and night are the same dark, and the depth's own
+      // eye adaptation, depth-light.js, is all the opening up there is)
+      const sky = Math.min(1, Math.max(0, (D.depth.value - 30) / 90));
+      const want = 1 + (Math.min(1.6, 1 / (0.45 + 0.55 * level)) - 1) * (1 - sky);
+      exposure.value += (want - exposure.value) * Math.min(1, 1 / 45 + Math.abs(want - exposure.value) * 0.02);
       camera.updateMatrixWorld();
       projectionInverse.value.copy(camera.projectionMatrixInverse);
       cameraWorld.value.copy(camera.matrixWorld);

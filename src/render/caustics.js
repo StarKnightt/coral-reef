@@ -4,6 +4,9 @@
 import * as THREE from 'three/webgpu';
 import { Fn, uniform, vec2, vec3, vec4, positionGeometry, varying, dFdx, dFdy, abs, cos, float } from 'three/tsl';
 import { rng } from '../core/noise.js';
+import { uniforms } from './optics.js';
+import { D } from './depth-light.js';
+import { W } from '../world/weather-uniforms.js';
 
 export function createCaustics({ size = 1024 } = {}) {
   const uTime = uniform(0);
@@ -37,7 +40,8 @@ export function createCaustics({ size = 1024 } = {}) {
       const ph = p.x.mul(wv.kx).add(p.y.mul(wv.ky)).mul(Math.PI * 2).add(uTime.mul(wv.w)).add(wv.p);
       off = off.add(vec2(wv.kx / wv.kk, wv.ky / wv.kk).mul(cos(ph).mul(wv.amp)));
     }
-    return p.add(off);
+    // a rougher sea focuses the light into a tighter, busier net
+    return p.add(off.mul(W.sea.mul(0.3).add(0.95)));
   });
 
   // The grid reaches past the tile so rays from outside can land inside it.
@@ -75,6 +79,9 @@ export function createCaustics({ size = 1024 } = {}) {
   return {
     texture: target.texture,
     render(renderer, time) {
+      // under thick cloud or in heavy rain there are no caustics to draw (optics.js fades them out), nor where
+      // everything in sight is past the depth they reach
+      if (uniforms.causticStrength.value < 0.01 || D.depth.value > 45) return;
       uTime.value = time;
       const prevTarget = renderer.getRenderTarget();
       renderer.getClearColor(previous);

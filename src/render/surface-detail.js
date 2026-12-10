@@ -5,15 +5,27 @@ import {
 } from 'three/tsl';
 import { makeDetailTexture, makeDetailSlopeTexture } from './textures.js';
 
+// These textures are mostly read from three sides at once. The two sides a surface is not facing count for
+// next to nothing, yet they are exactly the ones seen edge-on, where anisotropic filtering takes the most
+// samples: at 8x it was about half of all the time the GPU spent on a frame. The open sea floor, the one
+// place the extra sharpness shows, keeps its own sharper copy (world/terrain.js).
+const DETAIL_ANISOTROPY = 2;
+
 let detail = null;
 export function detailTexture() {
-  detail ??= makeDetailTexture(512);
+  if (!detail) {
+    detail = makeDetailTexture(512);
+    detail.anisotropy = DETAIL_ANISOTROPY;
+  }
   return detail;
 }
 
 let slopes = null;
 export function detailSlopeTexture() {
-  slopes ??= makeDetailSlopeTexture(detailTexture());
+  if (!slopes) {
+    slopes = makeDetailSlopeTexture(detailTexture());
+    slopes.anisotropy = DETAIL_ANISOTROPY;
+  }
   return slopes;
 }
 

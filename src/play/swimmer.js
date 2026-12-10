@@ -1,20 +1,26 @@
-// You, in the water. Momentum and drag make the swimming floaty; the surface is its own state machine:
-// under water → a leap when you come up fast → floating with your eyes just above the swell → diving again.
-// Keyboard, mouse and touch all end up as the same few numbers in `input`.
+// You, in the water and out of it. Momentum and drag make the swimming floaty; the surface is its own state
+// machine: under water → a leap when you come up fast → floating with your eyes just above the swell → diving
+// again. Where the water is too shallow to float you stand up and walk: up the beach, into the trees, over
+// the hills, and back into the sea on the other side. Keyboard, mouse and touch all end up as the same few
+// numbers in `input`.
 import * as THREE from 'three/webgpu';
 import { waveHeight } from '../world/waves.js';
-import { seabed } from '../world/layout.js';
+import { HOME } from '../world/layout.js';
+import { floorAt, WORLD_RADIUS } from '../world/archipelago.js';
 import { clamp, mix } from '../core/noise.js';
 
-const CENTRE = { x: -6, z: -14 };
 const UP = new THREE.Vector3(0, 1, 0);
 const FLOAT_EYE = 0.34;
 // any lower while floating and the lens slices the water, showing a flat disc under the camera
 const CLEAR = 0.15;
+/** Eye height standing. */
+const STAND = 1.68;
+/** Water shallower than this and you stand; deeper than WADE and you are afloat again. */
+const SHALLOW = 1.0, WADE = 1.3;
 const damp = (a, b, rate, dt) => a + (b - a) * (1 - Math.exp(-rate * dt));
 
 /** Tops of the corals as a height grid, so you glide over them instead of through them. */
-function coralHeights(colonies) {
+export function coralHeights(colonies) {
   const step = 0.35, x0 = -48, z0 = -72, w = 258, h = 320;
   const grid = new Float32Array(w * h).fill(-99);
   const shape = { staghorn: [0.6, 0.55], table: [0.8, 0.5], boulder: [0.45, 0.45], brain: [0.45, 0.4], fan: [0.35, 1.0], tubes: [0.2, 0.5], leather: [0.35, 0.35], digitate: [0.28, 0.25], cauliflower: [0.26, 0.28] };
@@ -43,8 +49,19 @@ function coralHeights(colonies) {
   };
 }
 
-export function createSwimmer({ camera, element, colonies }) {
-  const coralTop = coralHeights(colonies);
+/**
+ * `obstacles(x, z, radius, out)` fills `out` with { x, z, r } circles you cannot walk through (tree trunks,
+ * boulders). `platform(x, z)` is the height of any deck there (-Infinity for none). `solids(position, radius,
+ * velocity)` pushes a swimmer out of anything solid under water (things.js). All optional.
+ */
+export function createSwimmer({ camera, element, colonies, coralTop = coralHeights(colonies), obstacles = null, platform = null, solids = null }) {
+  /** The ground under a walker: the island, or a deck they are already up on (or one small step below). */
+  const footing = (x, z, feet) => {
+    const ground = floorAt(x, z);
+    if (!platform) return ground;
+    const deck = platform(x, z);
+    return deck > ground && feet > deck - 0.6 ? deck : ground;
+  };
   const input = { forward: 0, strafe: 0, rise: 0, turn: 0, boost: false };
   const keys = new Set();
   const stick = { x: 0, y: 0 };
@@ -60,6 +77,13 @@ export function createSwimmer({ camera, element, colonies }) {
   let state = 'under';
   let held = true; // fixed shot: nothing moves until the player does something
   let stroke = 0, breath = 3.5, sinceLook = 10, levelling = 0, fovKick = 0, stateAge = 10;
+  // on foot
+  let grounded = true, stride = 0, bob = 0, wading = 0, mount = null;
+  const blocks = [];
+  const stateAt = (from) => {
+    if (from[1] <= 0.05) return 'under';
+    return floorAt(from[0], from[2]) > -SHALLOW ? 'land' : 'float';
+  };
 
   function lookFrom(from, to) {
     const dx = to[0] - from[0], dy = to[1] - from[1], dz = to[2] - from[2];
@@ -75,7 +99,8 @@ export function createSwimmer({ camera, element, colonies }) {
     lookFrom(from, to);
     roll = 0;
     held = true;
-    state = from[1] > 0.05 ? 'float' : 'under';
+    mount = null;
+    state = stateAt(from);
     apply(0);
     emit('teleport', { under: state === 'under' });
   }
@@ -87,7 +112,7 @@ export function createSwimmer({ camera, element, colonies }) {
     lookFrom(from, to);
     roll = bank;
     held = true;
-    state = from[1] > 0.05 ? 'float' : 'under';
+    state = stateAt(from);
     apply(0);
   }
 
@@ -121,11 +146,12 @@ export function createSwimmer({ camera, element, colonies }) {
   }
 
   // ---------- keyboard and mouse ----------
-  const KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'KeyC', 'KeyQ', 'KeyE', 'ShiftLeft', 'ShiftRight']);
+  const KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'KeyC', 'KeyQ', 'KeyE', 'ShiftLeft', 'ShiftRight', 'KeyF', 'KeyB']);
   addEventListener('keydown', (e) => {
     if (!KEYS.has(e.code) || e.ctrlKey || e.metaKey || e.altKey) return;
     e.preventDefault();
-    keys.add(e.code);
+    if (!e.repeat && (e.code === 'KeyF' || e.code === 'KeyB')) emit(e.code === 'KeyF' ? 'board' : 'call');
+    else keys.add(e.code);
     release();
     emit('gesture');
   });
@@ -154,6 +180,8 @@ export function createSwimmer({ camera, element, colonies }) {
   const touches = new Map();
   element.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse') return;
+    // no mouse events made up from the touch afterwards: they would ask for pointer lock on a phone
+    e.preventDefault();
     emit('gesture');
     release();
     const role = e.clientX < innerWidth * 0.45 && ![...touches.values()].some((t) => t.role === 'stick') ? 'stick' : 'look';
@@ -207,9 +235,96 @@ export function createSwimmer({ camera, element, colonies }) {
     stateAge = 0;
   }
 
+  /** On foot: up the beach, through the shallows, under the trees. */
+  function walk(dt, wy) {
+    const ground = footing(position.x, position.z, position.y - STAND);
+    const depth = Math.max(0, wy - ground);
+    forward.set(0, 0, -1).applyEuler(euler.set(0, yaw, 0));
+    right.set(1, 0, 0).applyEuler(euler.set(0, yaw, 0));
+    wish.set(0, 0, 0).addScaledVector(forward, input.forward).addScaledVector(right, input.strafe * 0.85);
+    if (wish.lengthSq() > 1) wish.normalize();
+    const effort = wish.length();
+    // water to the knees slows you; to the chest it nearly stops you
+    wading = clamp(depth / 1.1);
+    const speed = (input.boost ? 6.6 : 3.3) * mix(1, 0.42, wading);
+    const grip = grounded ? 11 : 1.6;
+    velocity.x = damp(velocity.x, wish.x * speed, grip, dt);
+    velocity.z = damp(velocity.z, wish.z * speed, grip, dt);
+    velocity.y -= 19 * dt;
+    if (grounded && input.rise > 0.1 && wading < 0.6) {
+      velocity.y = 5.4;
+      grounded = false;
+      emit('jump', { at: position });
+    }
+    const x0 = position.x, z0 = position.z;
+    position.addScaledVector(velocity, dt);
+
+    // trunks and boulders
+    if (obstacles) {
+      obstacles(position.x, position.z, 1.6, blocks);
+      for (const b of blocks) {
+        const dx = position.x - b.x, dz = position.z - b.z;
+        const reach = b.r + 0.32;
+        const d2 = dx * dx + dz * dz;
+        if (d2 >= reach * reach || d2 < 1e-6) continue;
+        const d = Math.sqrt(d2);
+        position.x = b.x + (dx / d) * reach;
+        position.z = b.z + (dz / d) * reach;
+      }
+    }
+
+    // A rock face is not a path: ground that rises faster than about 50 degrees turns you along it.
+    if (grounded) {
+      const f0 = footing(x0, z0, position.y - STAND);
+      const tooSteep = (x, z) => footing(x, z, position.y - STAND) - f0 > Math.hypot(x - x0, z - z0) * 1.2 + 0.04;
+      if (tooSteep(position.x, position.z)) {
+        if (!tooSteep(position.x, z0)) position.z = z0;
+        else if (!tooSteep(x0, position.z)) position.x = x0;
+        else { position.x = x0; position.z = z0; }
+      }
+    }
+
+    const feet = position.y - STAND;
+    const floor = footing(position.x, position.z, feet);
+    if (feet <= floor + 0.02 || (grounded && feet < floor + 0.45 && velocity.y <= 0)) {
+      // feet on the ground: follow it, easing over small steps so the view does not rattle
+      if (!grounded) emit('landed', { at: position, speed: -velocity.y, wet: floor < wy });
+      grounded = true;
+      velocity.y = 0;
+      // (standing up out of the water is a push up through it, not a jolt: there the eye rises at most 2.4 m/s)
+      const eased = damp(position.y, floor + STAND, 22, dt);
+      position.y = wading > 0.25 && eased > position.y ? Math.min(eased, position.y + 2.4 * dt) : eased;
+      if (position.y < floor + STAND - (wading > 0.25 ? 0.6 : 0.3)) position.y = floor + STAND - (wading > 0.25 ? 0.6 : 0.3);
+    } else grounded = false;
+
+    // footfalls
+    const moved = Math.hypot(position.x - x0, position.z - z0);
+    if (grounded) {
+      stride += moved;
+      if (stride > (input.boost ? 1.55 : 0.82)) {
+        stride = 0;
+        emit('step', { at: position, wet: floor < wy + 0.05, depth: Math.max(0, wy - floor), run: input.boost });
+      }
+      bob += moved * (input.boost ? 4.2 : 7.2);
+    }
+
+    // too deep to stand: afloat again
+    if (wy - floor > WADE) {
+      setState('float');
+      position.y = Math.max(position.y, wy + CLEAR);
+      emit('surface', { at: position, speed: 0.2 });
+    }
+    return effort;
+  }
+
   function step(dt, time) {
     stateAge += dt;
     const wy = waveHeight(position.x, position.z, time);
+    if (state === 'land') {
+      const effort = walk(dt, wy);
+      edge(dt);
+      return effort;
+    }
     forward.set(0, 0, -1).applyEuler(euler.set(pitch, yaw, 0));
     right.set(1, 0, 0).applyEuler(euler.set(0, yaw, 0));
     const surface = state === 'float';
@@ -283,38 +398,59 @@ export function createSwimmer({ camera, element, colonies }) {
       velocity.y = Math.max(0, velocity.y);
     }
 
-    // ---------- the edges of the world ----------
-    if (position.y < wy - 0.02) {
-      const floor = Math.max(seabed(position.x, position.z) + 0.65, coralTop(position.x, position.z) + 0.36);
+    // ---------- the floor, and the shore ----------
+    const ground = floorAt(position.x, position.z);
+    if (wy - ground < SHALLOW && state !== 'air') {
+      // the water has run out: stand up
+      if (state === 'under') emit('surface', { at: position, speed: 0.3 });
+      setState('land');
+      grounded = false;
+      velocity.y = Math.max(velocity.y, 0);
+      position.y = Math.max(position.y, Math.min(wy + CLEAR, ground + STAND));
+      emit('ashore', { at: position });
+    } else if (state === 'air' && position.y - STAND < ground && velocity.y < 0) {
+      // a leap that comes down on the beach
+      setState('land');
+      grounded = false;
+    } else if (position.y < wy - 0.02) {
+      // (-99 is the coral maps' "nothing here": now that the floor goes far deeper than that, it must not be one)
+      const top = coralTop(position.x, position.z);
+      const floor = Math.max(ground + 0.65, top > -98 ? top + 0.36 : -Infinity);
       if (position.y < floor) {
         position.y = damp(position.y, Math.min(floor, -0.6), 7, dt);
         if (velocity.y < 0) velocity.y *= Math.exp(-8 * dt);
       }
-      if (position.y < -14) { position.y = -14; velocity.y = Math.max(0, velocity.y); }
+      // wrecks, arches, rocks: whatever stands on the floor that you cannot swim through
+      if (solids) solids(position, 0.42, velocity);
     }
-    const ox = position.x - CENTRE.x, oz = position.z - CENTRE.z;
-    const away = Math.hypot(ox, oz);
-    const limit = state === 'under' ? 54 : 68;
-    if (away > limit) {
-      // a gentle current brings you back
-      const push = Math.min(4, (away - limit) * 0.8) * dt;
-      velocity.x -= (ox / away) * push;
-      velocity.z -= (oz / away) * push;
-      if (away > limit + 12) { position.x = CENTRE.x + (ox / away) * (limit + 12); position.z = CENTRE.z + (oz / away) * (limit + 12); }
-    }
+    edge(dt);
 
     // exhale now and then
     if (state === 'under') {
       breath -= dt * (input.boost ? 1.5 : 1);
       if (breath <= 0 && position.y < wy - 0.8) {
-        breath = 4.5 + Math.random() * 2.5;
+        // (quicker when afraid: fx/deep.js sets breathRate)
+        breath = (4.5 + Math.random() * 2.5) / Math.max(1, api.breathRate);
         emit('breath', { at: position, forward });
       }
     }
     return effort;
   }
 
-  return {
+  /** The edge of the world: a current (or, on foot, nothing at all: no land lies that far out) turns you back. */
+  function edge(dt) {
+    const ox = position.x - HOME.x, oz = position.z - HOME.z;
+    const away = Math.hypot(ox, oz);
+    if (away <= WORLD_RADIUS) return;
+    const push = Math.min(6, (away - WORLD_RADIUS) * 0.8) * dt;
+    velocity.x -= (ox / away) * push;
+    velocity.z -= (oz / away) * push;
+    if (away > WORLD_RADIUS + 20) { position.x = HOME.x + (ox / away) * (WORLD_RADIUS + 20); position.z = HOME.z + (oz / away) * (WORLD_RADIUS + 20); }
+  }
+
+  const api = {
+    /** How much faster than at rest you breathe (1 calm; fx/deep.js raises it when something is after you). */
+    breathRate: 1,
     input,
     buttons,
     position,
@@ -323,6 +459,24 @@ export function createSwimmer({ camera, element, colonies }) {
     get yaw() { return yaw; },
     get pitch() { return pitch; },
     get held() { return held; },
+    get grounded() { return grounded; },
+    get wading() { return wading; },
+    get mount() { return mount; },
+    set obstacles(fn) { obstacles = fn; },
+    /**
+     * Ride something (the boat). While mounted the vehicle moves you: each frame it is given the input and
+     * the time step and returns where your eyes are and how far it turned. Null to get off, at `at`.
+     */
+    ride(vehicle, at = null) {
+      mount = vehicle;
+      if (!vehicle && at) {
+        position.copy(at);
+        velocity.set(0, 0, 0);
+        setState(floorAt(at.x, at.z) > -SHALLOW ? 'land' : 'float');
+        grounded = false;
+      }
+      if (vehicle) { state = 'boat'; velocity.set(0, 0, 0); }
+    },
     on(listener) { listeners.push(listener); },
     setPose,
     drive,
@@ -353,19 +507,40 @@ export function createSwimmer({ camera, element, colonies }) {
       pitch = damp(pitch, wantPitch, 16, dt);
       const turnRate = (yaw - lastYaw) / dt;
 
+      if (mount) {
+        // the vehicle carries you; you only look around
+        const turned = mount.drive(input, dt, time, position);
+        yaw += turned;
+        wantYaw += turned;
+        roll = damp(roll, 0, 3.5, dt);
+        camera.position.copy(position);
+        apply();
+        fovKick = damp(fovKick, mix(0, 6, clamp((mount.speed - 6) / 10)), 3, dt);
+        const f = baseFov + fovKick;
+        if (Math.abs(camera.fov - f) > 0.02) { camera.fov = f; camera.updateProjectionMatrix(); }
+        return;
+      }
+
       const sub = Math.max(1, Math.ceil(dt / (1 / 60)));
       let effort = 0;
       for (let i = 0; i < sub; i++) effort = step(dt / sub, time - dt + (dt / sub) * (i + 1));
 
       const under = state === 'under';
-      roll = damp(roll, clamp(-turnRate * 0.028, -0.06, 0.06) - input.strafe * 0.022 + (under ? Math.sin(time * 0.53) * 0.006 : 0), 3.5, dt);
+      const afoot = state === 'land';
+      roll = damp(roll, clamp(-turnRate * 0.028, -0.06, 0.06) - input.strafe * (afoot ? 0.006 : 0.022) + (under ? Math.sin(time * 0.53) * 0.006 : 0), 3.5, dt);
       camera.position.copy(position);
       if (under) {
         camera.position.y += Math.sin(time * 1.25) * 0.014 + Math.sin(stroke) * 0.007 * effort;
+      } else if (afoot && grounded) {
+        // the lift and sway of a walk
+        const going = clamp(Math.hypot(velocity.x, velocity.z) / 3.3);
+        camera.position.y += Math.abs(Math.sin(bob)) * 0.045 * going - 0.02 * going;
+        camera.position.addScaledVector(right, Math.cos(bob) * 0.018 * going);
       }
       apply();
 
-      fovKick = damp(fovKick, mix(0, 5, clamp((velocity.length() - 1.7) / 1.8)), 3, dt);
+      const pace = afoot ? (Math.hypot(velocity.x, velocity.z) - 4.2) / 2.2 : (velocity.length() - 1.7) / 1.8;
+      fovKick = damp(fovKick, mix(0, 5, clamp(pace)), 3, dt);
       const fov = baseFov + fovKick;
       if (Math.abs(camera.fov - fov) > 0.02) {
         camera.fov = fov;
@@ -373,4 +548,5 @@ export function createSwimmer({ camera, element, colonies }) {
       }
     },
   };
+  return api;
 }
