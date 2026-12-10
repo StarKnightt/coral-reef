@@ -1,6 +1,8 @@
 // A fish from a few profile curves. Local +X is the nose, +Y up, total length 1.
 // aSide = where each vertex sits in the side view (the species painting is projected from there),
-// aFin = 0 body, 1 fin membrane, 2 pectoral fin.
+// aFin = 0 body, 1 fin membrane, 2 pectoral fin, 3 eye.
+// aRay = on a fin: x counts fin rays along it, y runs 0 at the body to 1 at the free edge;
+//        on an eye: where on the eye's disc, -1..1.
 import * as THREE from 'three/webgpu';
 
 /** Smooth interpolation through [t, value] pairs. */
@@ -26,16 +28,36 @@ const NOSE = 0.5;
  * spec: { top, bottom, width: [[t, v]], tailBase, tail: 'fork'|'lyre'|'round'|'square',
  *         tailSpan, dorsal: [t0, t1, height], anal: [t0, t1, height], pectoral: length }
  */
-export function fishGeometry(spec, { rings = 22, segments = 16 } = {}) {
+/** Where the eye sits and how big it is, in fish units: the painting and the model agree on this. */
+export function eyeSpot(spec) {
   const top = curve(spec.top), bottom = curve(spec.bottom), width = curve(spec.width);
-  const position = [], normal = [], side = [], fin = [], index = [];
+  const te = spec.eyeAt ?? 0.12;
+  const x = NOSE + ((spec.tailBase ?? -0.34) - NOSE) * te;
+  return {
+    x,
+    y: (top(te) + bottom(te)) / 2 + (top(te) - bottom(te)) * (spec.eyeHeight ?? 0.16),
+    z: width(te),
+    r: spec.eyeSize ?? 0.032,
+  };
+}
+
+/** A smooth outline through a few [x, y] points. */
+function rounded(points, samples) {
+  const path = new THREE.CatmullRomCurve3(points.map(([x, y]) => new THREE.Vector3(x, y, 0)), false, 'centripetal');
+  return path.getPoints(samples).map((p) => [p.x, p.y]);
+}
+
+export function fishGeometry(spec, { rings = 22, segments = 16, fins = 1 } = {}) {
+  const top = curve(spec.top), bottom = curve(spec.bottom), width = curve(spec.width);
+  const position = [], normal = [], side = [], fin = [], ray = [], index = [];
   const tailBase = spec.tailBase ?? -0.34; // x where the body ends and the tail fin begins
   const xAt = (t) => NOSE + (tailBase - NOSE) * t;
-  const push = (x, y, z, kind = 0, n = [0, 0, 1]) => {
+  const push = (x, y, z, kind = 0, n = [0, 0, 1], u = 0, v = 0) => {
     position.push(x, y, z);
     normal.push(...n);
     side.push(x + 0.5, y + 0.5);
     fin.push(kind);
+    ray.push(u, v);
     return position.length / 3 - 1;
   };
 
@@ -66,18 +88,29 @@ export function fishGeometry(spec, { rings = 22, segments = 16 } = {}) {
 
   // median fins: a strip from the body edge out to a fin margin
   const ridge = ([t0, t1, height], edge, sign, sweep) => {
-    const n = 12;
-    const base = [], tip = [];
+    const n = Math.max(6, Math.round(18 * fins)), rows = fins < 0.7 ? 1 : 2;
+    const count = Math.round(12 + (t1 - t0) * 40); // fin rays
+    const grid = [];
     for (let i = 0; i <= n; i++) {
       const u = i / n;
       const t = t0 + (t1 - t0) * u;
       const x = xAt(t);
       const y = edge(t) - sign * 0.012;
-      const h = height * Math.min(1, 0.35 + Math.sin(Math.min(1, u * 1.15) * Math.PI) * 0.8) * (u > 0.96 ? 0.55 : 1);
-      base.push(push(x, y, 0, 1));
-      tip.push(push(x - sweep * h * (0.5 + u), y + sign * h, 0, 1));
+      // rises quickly at the front, rounds over and tapers into the tail stalk
+      const h = height * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.62)), 0.7) * (0.82 + 0.18 * Math.sin(u * Math.PI));
+      const column = [];
+      for (let k = 0; k <= rows; k++) {
+        const v = k / rows;
+        column.push(push(x - sweep * h * (0.5 + u) * v, y + sign * h * v, 0, 1, [0, 0, 1], u * count, v));
+      }
+      grid.push(column);
     }
-    for (let i = 0; i < n; i++) index.push(base[i], tip[i], base[i + 1], base[i + 1], tip[i], tip[i + 1]);
+    for (let i = 0; i < n; i++) {
+      for (let k = 0; k < rows; k++) {
+        const a = grid[i][k], b = grid[i][k + 1], c = grid[i + 1][k], d = grid[i + 1][k + 1];
+        index.push(a, b, c, c, b, d);
+      }
+    }
   };
   if (spec.dorsal) ridge(spec.dorsal, top, 1, 0.55);
   if (spec.anal) ridge(spec.anal, bottom, -1, 0.55);
@@ -89,38 +122,79 @@ export function fishGeometry(spec, { rings = 22, segments = 16 } = {}) {
     fork: [[tailBase, yt], [back, mid + span], [back + 0.045, mid + span * 0.4], [back + 0.085, mid], [back + 0.045, mid - span * 0.4], [back, mid - span], [tailBase, yb]],
     lyre: [[tailBase, yt], [back - 0.07, mid + span * 1.15], [back + 0.05, mid + span * 0.42], [back + 0.075, mid], [back + 0.05, mid - span * 0.42], [back - 0.07, mid - span * 1.15], [tailBase, yb]],
     round: [[tailBase, yt], [back + 0.06, mid + span], [back, mid + span * 0.55], [back - 0.012, mid], [back, mid - span * 0.55], [back + 0.06, mid - span], [tailBase, yb]],
+    // a shark's: the spine runs up into a long upper lobe, with a short lower one
+    shark: [[tailBase, yt], [back - 0.115, mid + span * 1.55], [back - 0.1, mid + span * 1.2], [back + 0.03, mid + span * 0.35], [back + 0.05, mid], [back + 0.0, mid - span * 0.5], [back - 0.035, mid - span * 0.82], [tailBase, yb]],
     square: [[tailBase, yt], [back - 0.015, mid + span], [back + 0.03, mid + span * 0.45], [back + 0.035, mid], [back + 0.03, mid - span * 0.45], [back - 0.015, mid - span], [tailBase, yb]],
   };
-  const outline = shapes[spec.tail ?? 'fork'];
-  const hub = push(tailBase + 0.02, mid, 0, 1);
-  // subdivide each edge so the swim wave bends the fin smoothly
-  const ids = [];
-  for (let i = 0; i < outline.length; i++) {
-    const [x0, y0] = outline[i];
-    const next = outline[i + 1];
-    ids.push(push(x0, y0, 0, 1));
-    if (!next) break;
-    for (let k = 1; k < 3; k++) ids.push(push(x0 + (next[0] - x0) * (k / 3), y0 + (next[1] - y0) * (k / 3), 0, 1));
+  // the corner points become a smooth margin; rays fan out from the stalk
+  const outline = rounded(shapes[spec.tail ?? 'fork'], Math.max(12, Math.round(30 * fins)));
+  const hubX = tailBase + 0.02;
+  const rim = [], half = [], root = [];
+  outline.forEach(([x, y], i) => {
+    const u = (i / (outline.length - 1)) * 26;
+    root.push(push(hubX, mid + (y - mid) * 0.12, 0, 1, [0, 0, 1], u, 0));
+    half.push(push((hubX + x) / 2, mid + (y - mid) * 0.56, 0, 1, [0, 0, 1], u, 0.5));
+    rim.push(push(x, y, 0, 1, [0, 0, 1], u, 1));
+  });
+  for (let i = 0; i < outline.length - 1; i++) {
+    index.push(root[i], half[i], root[i + 1], root[i + 1], half[i], half[i + 1]);
+    index.push(half[i], rim[i], half[i + 1], half[i + 1], rim[i], rim[i + 1]);
   }
-  for (let i = 0; i < ids.length - 1; i++) index.push(hub, ids[i], ids[i + 1]);
 
   // paired fins
   const pec = spec.pectoral ?? 0.13;
   const tp = spec.pectoralAt ?? 0.3;
   const px = xAt(tp), pw = width(tp), py = (top(tp) + bottom(tp)) / 2 - (top(tp) - bottom(tp)) * 0.08;
+  // stiff blades given point by point (a shark's fins): [x, y, z] outlines fanned from their first point;
+  // those with any z are a pair, one each side
+  for (const blade of spec.blades ?? []) {
+    for (const s of blade.some((q) => q[2]) ? [-1, 1] : [1]) {
+      const ids = blade.map(([x, y, z = 0]) => push(x, y, s * z, 1, z ? [0.2 * s, 0.9, 0.3 * s] : [0, 0, 1], 0, 0));
+      for (let i = 1; i < ids.length - 1; i++) index.push(ids[0], ids[i], ids[i + 1]);
+    }
+  }
+
   for (const s of [-1, 1]) {
     const n = [0.3 * s, 0, s];
-    const a = push(px, py + 0.022, s * pw * 0.93, 2, n);
-    const b = push(px - 0.012, py - 0.03, s * pw * 0.95, 2, n);
-    const c = push(px - pec, py + 0.012, s * (pw + pec * 0.42), 2, n);
-    const d = push(px - pec * 0.9, py - pec * 0.36, s * (pw + pec * 0.34), 2, n);
-    index.push(a, b, c, b, d, c);
+    if (pec > 0) {
+    // a rounded paddle, not a flat quad: three ribs from the base to a curved edge
+    const base = [[px, py + 0.022], [px - 0.006, py - 0.004], [px - 0.012, py - 0.03]];
+    const edge = [[px - pec * 0.86, py + 0.03], [px - pec, py - pec * 0.1], [px - pec * 0.8, py - pec * 0.4]];
+    const ids = [];
+    for (let k = 0; k < 3; k++) {
+      const row = [];
+      for (let m = 0; m <= 2; m++) {
+        const v = m / 2;
+        const out = pw * 0.94 + (pec * 0.42) * v * (k === 1 ? 1 : 0.86);
+        row.push(push(base[k][0] + (edge[k][0] - base[k][0]) * v, base[k][1] + (edge[k][1] - base[k][1]) * v, s * out, 2, n, k * 4.5, v));
+      }
+      ids.push(row);
+    }
+    for (let k = 0; k < 2; k++) {
+      for (let m = 0; m < 2; m++) index.push(ids[k][m], ids[k + 1][m], ids[k][m + 1], ids[k + 1][m], ids[k + 1][m + 1], ids[k][m + 1]);
+    }
     // pelvic fins under the chest
     const ya = bottom(tp + 0.06);
-    const e = push(px - 0.02, ya + 0.012, s * 0.012, 1, n);
-    const f = push(px - 0.09, ya + 0.016, s * 0.014, 1, n);
-    const g = push(px - 0.1, ya - (spec.pelvic ?? 0.06), s * 0.03, 1, n);
-    index.push(e, f, g);
+    const e = push(px - 0.02, ya + 0.012, s * 0.012, 1, n, 0, 0);
+    const f = push(px - 0.09, ya + 0.016, s * 0.014, 1, n, 5, 0);
+    const g = push(px - 0.1, ya - (spec.pelvic ?? 0.06), s * 0.03, 1, n, 3, 1);
+    const g2 = push(px - 0.05, ya - (spec.pelvic ?? 0.06) * 0.7, s * 0.024, 1, n, 1, 1);
+    index.push(e, f, g, e, g, g2);
+    }
+
+    // the eye: a low glassy dome over the painted one
+    const eye = eyeSpot(spec);
+    // it follows the flank, which narrows toward the nose, so no part of it is buried or stands proud
+    const flank = (x) => width((NOSE - x) / (NOSE - tailBase)) * 0.9;
+    const centre = push(eye.x, eye.y, s * (flank(eye.x) + eye.r * 0.3), 3, [0.1, 0, s], 0, 0);
+    const around = [];
+    for (let k = 0; k < 10; k++) {
+      const a = (k / 10) * Math.PI * 2, c = Math.cos(a), d = Math.sin(a);
+      const nn = new THREE.Vector3(c * 0.75, d * 0.75, s * 0.6).normalize();
+      const x = eye.x + c * eye.r * 0.9;
+      around.push(push(x, eye.y + d * eye.r * 0.9, s * (flank(x) - eye.r * 0.12), 3, [nn.x, nn.y, nn.z], c, d));
+    }
+    for (let k = 0; k < 10; k++) index.push(centre, around[k], around[(k + 1) % 10]);
   }
 
   const geometry = new THREE.BufferGeometry();
@@ -128,20 +202,28 @@ export function fishGeometry(spec, { rings = 22, segments = 16 } = {}) {
   geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normal, 3));
   geometry.setAttribute('aSide', new THREE.Float32BufferAttribute(side, 2));
   geometry.setAttribute('aFin', new THREE.Float32BufferAttribute(fin, 1));
+  geometry.setAttribute('aRay', new THREE.Float32BufferAttribute(ray, 2));
   geometry.setIndex(index);
   geometry.computeBoundingSphere();
-  // where the eyes go, for the fish that are looked at closely
-  const te = spec.eyeAt ?? 0.12;
-  geometry.userData.eye = {
-    x: xAt(te),
-    y: (top(te) + bottom(te)) / 2 + (top(te) - bottom(te)) * (spec.eyeHeight ?? 0.16),
-    z: width(te) * 0.84,
-    r: spec.eyeSize ?? 0.032,
-  };
+  geometry.userData.eye = eyeSpot(spec);
   return geometry;
 }
 
 export const SHAPES = {
+  // blacktip reef shark: a deep-chested torpedo, a tall swept first dorsal fin, long pectorals held out and down
+  shark: {
+    top: [[0, 0.008], [0.07, 0.034], [0.26, 0.092], [0.56, 0.07], [0.86, 0.027], [1, 0.02]],
+    bottom: [[0, -0.004], [0.08, -0.036], [0.3, -0.084], [0.6, -0.056], [0.86, -0.023], [1, -0.016]],
+    width: [[0, 0.012], [0.1, 0.058], [0.3, 0.078], [0.6, 0.05], [0.86, 0.018], [1, 0.008]],
+    tailBase: -0.35, tail: 'shark', tailSpan: 0.13, pectoral: 0, eyeAt: 0.075, eyeHeight: 0.1, eyeSize: 0.012,
+    blades: [
+      [[0.14, 0.055], [0.045, 0.15], [-0.04, 0.215], [-0.062, 0.212], [-0.045, 0.14], [-0.062, 0.088], [-0.03, 0.05]], // first dorsal
+      [[-0.19, 0.025], [-0.262, 0.088], [-0.278, 0.084], [-0.272, 0.025]],                                               // second dorsal
+      [[-0.2, -0.018], [-0.268, -0.074], [-0.284, -0.07], [-0.278, -0.018]],                                          // anal
+      [[-0.03, -0.045, 0.015], [-0.105, -0.098, 0.05], [-0.122, -0.092, 0.05], [-0.115, -0.04, 0.012]],                  // pelvics
+      [[0.225, -0.035, 0.045], [0.11, -0.095, 0.15], [0.005, -0.142, 0.225], [-0.012, -0.132, 0.215], [0.05, -0.075, 0.12], [0.1, -0.04, 0.04]], // pectorals
+    ],
+  },
   anthias: {
     top: [[0, 0.002], [0.08, 0.062], [0.28, 0.122], [0.58, 0.11], [0.86, 0.058], [1, 0.044]],
     bottom: [[0, -0.014], [0.1, -0.058], [0.32, -0.108], [0.6, -0.098], [0.86, -0.052], [1, -0.04]],

@@ -35,38 +35,56 @@ function carapacePainting() {
       seeds.push([Math.cos(a) * 0.93, Math.sin(a) * 0.93, 'marginal']);
     }
     const image = g.createImageData(w, h);
-    const dark = [58, 42, 24], mid = [104, 78, 42], amber = [166, 124, 62], olive = [92, 88, 50];
+    const data = image.data;
+    // Three quarters of a million pixels: no arrays made per pixel, and the seeds laid out flat.
+    const n = seeds.length;
+    const sx = new Float64Array(n), sz = new Float64Array(n), kx = new Float64Array(n), kz = new Float64Array(n), kw = new Float64Array(n);
+    seeds.forEach((s, i) => {
+      sx[i] = s[0]; sz[i] = s[1];
+      kx[i] = s[2] === 'marginal' ? 1 : 1.15;
+      kz[i] = s[2] === 'vertebral' ? 1.05 : 0.9;
+      kw[i] = s[2] === 'marginal' ? 1.35 : 1;
+    });
+    const sat = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
     for (let j = 0; j < h; j++) {
       const z = (j / h) * 2 - 1;
       for (let i = 0; i < w; i++) {
         const x = (i / w) * 2 - 1;
         const warp = fbm2(x * 4, z * 4, 3) * 0.05;
-        let d1 = 9, d2 = 9, best = null;
-        for (const s of seeds) {
-          const dx = (x + warp - s[0]) * (s[2] === 'marginal' ? 1 : 1.15), dz = (z + warp - s[1]) * (s[2] === 'vertebral' ? 1.05 : 0.9);
-          const weight = s[2] === 'marginal' ? 1.35 : 1;
-          const d = Math.hypot(dx, dz) * weight;
+        let d1 = 9, d2 = 9, best = 0;
+        for (let s = 0; s < n; s++) {
+          const dx = (x + warp - sx[s]) * kx[s], dz = (z + warp - sz[s]) * kz[s];
+          const d = Math.sqrt(dx * dx + dz * dz) * kw[s];
           if (d < d1) { d2 = d1; d1 = d; best = s; } else if (d < d2) d2 = d;
         }
         // streaks fan out from the rear corner of each scute
-        const ax = x - (best[0] - 0.12), az = z - best[1] * 1.02;
+        const bx = sx[best], bz = sz[best];
+        const ax = x - (bx - 0.12), az = z - bz * 1.02;
         const ang = Math.atan2(az, ax);
-        const streak = noise2(ang * 7.5 + best[0] * 13, best[1] * 7 + Math.hypot(ax, az) * 2.2) + noise2(ang * 19, best[0] * 31) * 0.2;
-        let c = mix3(dark, mid, Math.max(0, Math.min(1, 0.5 + streak * 1.3)));
-        c = mix3(c, amber, Math.max(0, Math.min(1, (streak - 0.2) * 1.8)) * 0.62);
-        c = mix3(c, mid, Math.max(0, Math.min(1, 0.3 + fbm2(x * 7 + 3, z * 7, 3) * 1.4)) * 0.45);
-        c = mix3(c, olive, Math.max(0, Math.min(1, fbm2(x * 3 + 7, z * 3, 3) * 1.7)));
+        const streak = noise2(ang * 7.5 + bx * 13, bz * 7 + Math.sqrt(ax * ax + az * az) * 2.2) + noise2(ang * 19, bx * 31) * 0.2;
+        // dark -> mid -> amber along the streaks, then mottled with mid brown and olive
+        let t = sat(0.5 + streak * 1.3);
+        let cr = 58 + (104 - 58) * t, cg = 42 + (78 - 42) * t, cb = 24 + (42 - 24) * t;
+        t = sat((streak - 0.2) * 1.8) * 0.62;
+        cr += (166 - cr) * t; cg += (124 - cg) * t; cb += (62 - cb) * t;
+        t = sat(0.3 + fbm2(x * 7 + 3, z * 7, 3) * 1.4) * 0.45;
+        cr += (104 - cr) * t; cg += (78 - cg) * t; cb += (42 - cb) * t;
+        t = sat(fbm2(x * 3 + 7, z * 3, 3) * 1.7);
+        cr += (92 - cr) * t; cg += (88 - cg) * t; cb += (50 - cb) * t;
         // an old shell is never clean: algae in blotches, a dusting of pale sediment
-        c = mix3(c, [66, 62, 36], Math.max(0, Math.min(1, (fbm2(x * 5.3 + 11, z * 5.3 - 4, 4) - 0.02) * 2.8)) * 0.78);
-        c = mix3(c, [146, 128, 90], Math.max(0, Math.min(1, (fbm2(x * 10 - 7, z * 10 + 2, 4) - 0.12) * 2.4)) * 0.42);
+        t = sat((fbm2(x * 5.3 + 11, z * 5.3 - 4, 4) - 0.02) * 2.8) * 0.78;
+        cr += (66 - cr) * t; cg += (62 - cg) * t; cb += (36 - cb) * t;
+        t = sat((fbm2(x * 10 - 7, z * 10 + 2, 4) - 0.12) * 2.4) * 0.42;
+        cr += (146 - cr) * t; cg += (128 - cg) * t; cb += (90 - cb) * t;
         const grain = 1 + noise2(x * 90, z * 90) * 0.2 + noise2(x * 24, z * 24) * 0.16;
-        const seam = Math.max(0, 1 - (d2 - d1) / 0.022);
-        c = mix3([c[0] * grain, c[1] * grain, c[2] * grain], [46, 38, 24], seam * 0.72);
+        const seam = Math.max(0, 1 - (d2 - d1) / 0.022) * 0.72;
+        cr *= grain; cg *= grain; cb *= grain;
+        cr += (46 - cr) * seam; cg += (38 - cg) * seam; cb += (24 - cb) * seam;
         // fine pale edge beside each seam
-        const lip = Math.max(0, 1 - Math.abs((d2 - d1) - 0.032) / 0.012);
-        c = mix3(c, [150, 128, 84], lip * 0.14);
+        const lip = Math.max(0, 1 - Math.abs((d2 - d1) - 0.032) / 0.012) * 0.14;
+        cr += (150 - cr) * lip; cg += (128 - cg) * lip; cb += (84 - cb) * lip;
         const k = (j * w + i) * 4;
-        image.data[k] = c[0]; image.data[k + 1] = c[1]; image.data[k + 2] = c[2]; image.data[k + 3] = 255;
+        data[k] = cr; data[k + 1] = cg; data[k + 2] = cb; data[k + 3] = 255;
       }
     }
     g.putImageData(image, 0, 0);

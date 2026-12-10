@@ -1,5 +1,7 @@
 // Real frame pacing while swimming, on the real GPU.
-//   node scripts/perf.mjs [--size 1920x1080] [--seconds 6] [--built] [--query k=v]
+//   node scripts/perf.mjs [--size 1920x1080] [--seconds 6] [--built] [--query k=v] [--root ../other-checkout]
+// REEF_UNCAPPED=1 lets frames run faster than the display. --root times another checkout (a before-and-after).
+import path from 'node:path';
 import { launch, assertGpu, bye } from './gpu.mjs';
 import { serve } from './serve.mjs';
 
@@ -11,7 +13,8 @@ const opt = (name, fallback) => {
 const [width, height] = String(opt('size', '1920x1080')).split('x').map(Number);
 const seconds = Number(opt('seconds', 6));
 
-const { url } = await serve({ built: argv.includes('--built') });
+const root = opt('root', null);
+const { url } = await serve({ built: argv.includes('--built'), ...(root ? { root: path.resolve(root) } : {}) });
 const { page } = await launch({ width, height, timeout: 420000 });
 page.on('pageerror', (e) => console.log('pageerror', e.message));
 const query = new URLSearchParams('hud=0');

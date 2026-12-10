@@ -5,8 +5,9 @@ import { onExit } from './gpu.mjs';
 
 export const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
-export async function serve({ built = false, port = 5199 } = {}) {
-  const options = { root: ROOT, logLevel: 'warn' };
+/** `root` serves another checkout instead (another worktree, for before-and-after measurements). */
+export async function serve({ built = false, port = 5199, root = ROOT } = {}) {
+  const options = { root, logLevel: 'warn' };
   const server = built
     ? await preview({ ...options, preview: { port, strictPort: false, open: false } })
     : await createServer({ ...options, server: { port, strictPort: false, open: false, hmr: false, watch: null } });

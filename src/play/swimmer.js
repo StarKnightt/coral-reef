@@ -14,7 +14,7 @@ const CLEAR = 0.15;
 const damp = (a, b, rate, dt) => a + (b - a) * (1 - Math.exp(-rate * dt));
 
 /** Tops of the corals as a height grid, so you glide over them instead of through them. */
-function coralHeights(colonies) {
+export function coralHeights(colonies) {
   const step = 0.35, x0 = -48, z0 = -72, w = 258, h = 320;
   const grid = new Float32Array(w * h).fill(-99);
   const shape = { staghorn: [0.6, 0.55], table: [0.8, 0.5], boulder: [0.45, 0.45], brain: [0.45, 0.4], fan: [0.35, 1.0], tubes: [0.2, 0.5], leather: [0.35, 0.35], digitate: [0.28, 0.25], cauliflower: [0.26, 0.28] };
@@ -43,8 +43,7 @@ function coralHeights(colonies) {
   };
 }
 
-export function createSwimmer({ camera, element, colonies }) {
-  const coralTop = coralHeights(colonies);
+export function createSwimmer({ camera, element, colonies, coralTop = coralHeights(colonies) }) {
   const input = { forward: 0, strafe: 0, rise: 0, turn: 0, boost: false };
   const keys = new Set();
   const stick = { x: 0, y: 0 };
@@ -154,6 +153,8 @@ export function createSwimmer({ camera, element, colonies }) {
   const touches = new Map();
   element.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse') return;
+    // no mouse events made up from the touch afterwards: they would ask for pointer lock on a phone
+    e.preventDefault();
     emit('gesture');
     release();
     const role = e.clientX < innerWidth * 0.45 && ![...touches.values()].some((t) => t.role === 'stick') ? 'stick' : 'look';

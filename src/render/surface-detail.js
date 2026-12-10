@@ -17,9 +17,34 @@ export function detailSlopeTexture() {
   return slopes;
 }
 
+// The reef reads these textures mostly from three sides at once. The two sides a surface is not facing count
+// for next to nothing, yet they are exactly the ones seen edge-on, where anisotropic filtering takes the most
+// samples: at 8x that was about a fifth of the GPU's whole frame under water. So coral and the sea floor read
+// copies filtered at 2x. Everything else (the island, the sky, the lens) keeps the 8x originals and looks
+// exactly as before; the broad patterns of the open sand use the original too (world/terrain.js).
+const REEF_ANISOTROPY = 2;
+const reefCopy = (tex) => {
+  const t = tex.clone();
+  t.anisotropy = REEF_ANISOTROPY;
+  t.needsUpdate = true;
+  return t;
+};
+
+let reefDetail = null;
+export function reefDetailTexture() {
+  reefDetail ??= reefCopy(detailTexture());
+  return reefDetail;
+}
+
+let reefSlopes = null;
+export function reefDetailSlopeTexture() {
+  reefSlopes ??= reefCopy(detailSlopeTexture());
+  return reefSlopes;
+}
+
 /** vec4 of the detail texture projected from three sides. `scale` is in tiles per metre. */
 export const triplanarDetail = Fn(([p, n, scale]) => {
-  const tex = detailTexture();
+  const tex = reefDetailTexture();
   const w0 = pow(abs(n), vec3(4));
   const w = w0.div(dot(w0, vec3(1)));
   const q = p.mul(scale);
@@ -33,7 +58,7 @@ export const worldDetail = (scale) => triplanarDetail(positionWorld, normalWorld
  * `lumps` bends by the soft noise, `cells` by the polyp cells.
  */
 export const detailNormal = Fn(([p, n, scale, lumps, cells]) => {
-  const tex = detailSlopeTexture();
+  const tex = reefDetailSlopeTexture();
   const w0 = pow(abs(n), vec3(4));
   const w = w0.div(dot(w0, vec3(1)));
   const q = p.mul(scale);

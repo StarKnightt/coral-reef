@@ -89,7 +89,7 @@ export function createParticlePool(max = 900) {
 
   const live = Array.from({ length: max }, () => ({ life: 0, kind: BUBBLE, p: new THREE.Vector3(), v: new THREE.Vector3(), size: 0, age: 0, seed: 0 }));
   const r = rng(31337);
-  let next = 0;
+  let next = 0, idle = 0;
 
   function emit(kind, position, velocity, size, life) {
     const q = live[next];
@@ -101,6 +101,7 @@ export function createParticlePool(max = 900) {
     q.life = life;
     q.age = 0;
     q.seed = r() * 100;
+    idle = 0;
   }
 
   const v = new THREE.Vector3(), p = new THREE.Vector3();
@@ -135,9 +136,12 @@ export function createParticlePool(max = 900) {
           if (r() < dt * 13) burst(BUBBLE, vent.at, 1, { spread: 0.05, size: [0.01, 0.036], life: [7, 10] });
         }
       }
+      if (idle > 1) return;
+      let alive = 0;
       for (let i = 0; i < max; i++) {
         const q = live[i];
         let alpha = 0;
+        if (q.life > 0) alive++;
         if (q.life > 0) {
           q.life -= dt;
           q.age += dt;
@@ -173,6 +177,8 @@ export function createParticlePool(max = 900) {
         style[k + 1] = alpha;
         style[k + 3] = q.kind === DROP ? Math.min(2.4, Math.abs(q.v.y) * 0.75) : 0;
       }
+      // one more pass after the last one dies writes its zero size; after that there is nothing to do
+      idle = alive === 0 ? idle + 1 : 0;
       dataAttr.needsUpdate = true;
       styleAttr.needsUpdate = true;
     },

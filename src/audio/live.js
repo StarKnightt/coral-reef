@@ -46,6 +46,8 @@ export function createLiveAudio({ swimmer, camera, fishes }) {
 
   return {
     get muted() { return muted; },
+    /** 'none' until the first gesture, then the AudioContext's own state (tests read it). */
+    get state() { return ctx ? ctx.state : 'none'; },
     toggle() {
       muted = !muted;
       try { localStorage.setItem('coral-reef:muted', muted ? '1' : '0'); } catch { /* ignore */ }

@@ -110,14 +110,18 @@ export function seabed(x, z) {
   y -= (1 - smooth(0.5, 4.5, pd)) * 0.45;
 
   // bommies: steep-sided rocky mounds
+  let bumps;
   for (const b of BOMMIES) {
     const dx = x - b.x, dz = z - b.z;
     const d2 = dx * dx + dz * dz;
     if (d2 > b.r * b.r * 2.6) continue;
     const rough = 1 + fbm2(x * 0.55 + b.x, z * 0.55 + b.z, 3) * 0.75;
     const t = clamp(1 - Math.sqrt(d2) / (b.r * rough));
+    if (t <= 0) continue;
     const shape = smooth(0, 0.72, t);
-    y += b.h * shape * (0.86 + 0.5 * fbm2(x * 0.9, z * 0.9, 3));
+    // the same for every bommie that reaches this point: work it out once
+    if (bumps === undefined) bumps = 0.86 + 0.5 * fbm2(x * 0.9, z * 0.9, 3);
+    y += b.h * shape * bumps;
   }
 
   // lumpy reef ground away from the channel
@@ -140,12 +144,21 @@ export function seabed(x, z) {
   return y;
 }
 
+// three octaves of noise never exceed 0.875 in size, times the 2.2 m it is scaled by
+const FRINGE = 0.875 * 2.2;
+
 /** 0 = open sand, 1 = reef rock. Drives ground colour and where things grow. */
 export function reefness(x, z) {
   let r = 0;
+  // The ragged edge is one noise value shared by every bommie, and it cannot move an edge by more than
+  // FRINGE metres: bommies further off than that are skipped, and the noise is only worked out if one is near.
+  let ragged;
   for (const b of BOMMIES) {
-    const d = Math.hypot(x - b.x, z - b.z);
-    r = Math.max(r, 1 - smooth(b.r * 0.72, b.r * 1.35, d + fbm2(x * 0.7, z * 0.7, 3) * 2.2));
+    const reach = b.r * 1.35 + FRINGE;
+    const dx = x - b.x, dz = z - b.z;
+    if (dx * dx + dz * dz > reach * reach) continue;
+    if (ragged === undefined) ragged = fbm2(x * 0.7, z * 0.7, 3) * 2.2;
+    r = Math.max(r, 1 - smooth(b.r * 0.72, b.r * 1.35, Math.hypot(dx, dz) + ragged));
   }
   const pd = pathDistance(x, z);
   const patches = smooth(0.02, 0.2, fbm2(x * 0.12 + 17, z * 0.12 - 4, 4));

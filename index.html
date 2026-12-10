@@ -6,9 +6,22 @@
 <title>Coral Reef</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%2312a9c1'/%3E%3Cpath d='M16 27V14M16 19l-6-6M16 17l7-8M10 13V8M23 9V5' stroke='%23ff9a62' stroke-width='3.2' stroke-linecap='round' fill='none'/%3E%3C/svg%3E">
 <meta name="description" content="Swim a sunny tropical coral reef in your browser, then break the surface into the sky.">
+<meta name="theme-color" content="#0f9fb8">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <script>
-  // ?hud=0 shows nothing at all, so this has to be known before the first paint
-  if (new URLSearchParams(location.search).get('hud') === '0') document.documentElement.classList.add('nohud');
+  (function () {
+    var q = new URLSearchParams(location.search), root = document.documentElement;
+    // ?hud=0 shows nothing at all, so this has to be known before the first paint
+    if (q.get('hud') === '0') root.classList.add('nohud');
+    // the same test as IS_TOUCH in src/core/config.js
+    if (matchMedia('(pointer: coarse)').matches || q.has('touch')) root.classList.add('touch');
+    // the page is a game, not a document: a drag never scrolls it and two fingers never zoom it (Safari ignores
+    // user-scalable=no and only listens to these)
+    document.addEventListener('touchmove', function (e) { if (e.cancelable) e.preventDefault(); }, { passive: false });
+    document.addEventListener('gesturestart', function (e) { e.preventDefault(); });
+  })();
 </script>
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #0f9fb8; }
@@ -69,20 +82,42 @@
   .hint.gone { opacity: 0; }
   .round { pointer-events: auto; width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(255, 255, 255, .45); background: rgba(4, 52, 78, .28);
            color: #fff; display: grid; place-items: center; cursor: pointer; padding: 0; touch-action: none; backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
-  .round:hover, .round.held { background: rgba(4, 52, 78, .52); }
+  @media (hover: hover) { .round:hover { background: rgba(4, 52, 78, .52); } }
+  .round.held { background: rgba(4, 52, 78, .52); }
   .round:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
   .round svg { width: 22px; height: 22px; fill: currentColor; }
   .round svg .s { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .sound { position: absolute; top: calc(14px + env(safe-area-inset-top)); right: calc(14px + env(safe-area-inset-right)); }
-  .pad { position: absolute; right: calc(18px + env(safe-area-inset-right)); bottom: calc(86px + env(safe-area-inset-bottom)); display: grid; gap: 14px; }
-  .pad .round { width: 60px; height: 60px; }
+
+  /* ---------- touch screens ----------
+     The page itself never moves: no scroll, pinch, double-tap zoom, pull-to-refresh, selection or long-press menu.
+     Controls exist all the time and only fade and slide in and out (.show), so a change of state costs no layout. */
+  html.touch, html.touch body { overscroll-behavior: none; touch-action: none; -webkit-user-select: none; user-select: none;
+                                -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; }
+  .touch .hint { bottom: calc(22px + env(safe-area-inset-bottom)); padding: 9px 22px 10px; gap: 2px; transition: opacity .45s; }
+  .touch .hint b { font-size: 18px; }
+  .touch .sound { top: calc(12px + env(safe-area-inset-top)); }
+  /* a touch over bright sand and sky needs a little more body than the desktop's glass */
+  .touch .round { background: rgba(3, 44, 68, .46); box-shadow: 0 2px 14px rgba(0, 30, 50, .16); -webkit-tap-highlight-color: transparent; }
+  .touch .round.held { background: rgba(3, 44, 68, .66); }
+  .touch .ctl { opacity: 0; visibility: hidden; pointer-events: none;
+                transition: opacity .22s ease, transform .32s cubic-bezier(.2, .8, .2, 1), visibility 0s linear .32s, background .15s; }
+  .touch .ctl.show { opacity: 1; visibility: visible; pointer-events: auto; transform: none; transition-delay: 0s; }
+  /* the right thumb: up over down, by the corner */
+  .pad { position: absolute; right: calc(18px + env(safe-area-inset-right)); bottom: calc(20px + env(safe-area-inset-bottom)); width: 60px; height: 134px; }
+  .pad .round { position: absolute; left: 0; bottom: 0; width: 60px; height: 60px; }
   .pad svg { width: 28px; height: 28px; }
-  @media (orientation: portrait) { .pad { bottom: calc(132px + env(safe-area-inset-bottom)); } }
+  .pad .up { bottom: 74px; transform: translateY(-12px) scale(.9); }
+  .pad .down { transform: translateY(12px) scale(.9); }
+  /* the stick comes up wherever the left thumb lands; pushed to its rim it brightens: faster */
   .stick { position: absolute; left: 0; top: 0; width: 0; height: 0; opacity: 0; transition: opacity .15s; }
   .stick.on { opacity: 1; }
   .stick::before, .stick i { content: ""; position: absolute; border-radius: 50%; }
-  .stick::before { width: 112px; height: 112px; left: -56px; top: -56px; border: 1.5px solid rgba(255, 255, 255, .55); background: rgba(4, 52, 78, .16); }
-  .stick i { width: 48px; height: 48px; left: -24px; top: -24px; background: rgba(255, 255, 255, .6); }
+  .stick::before { width: 112px; height: 112px; left: -56px; top: -56px; border: 2px solid rgba(255, 255, 255, .7); background: rgba(3, 44, 68, .24);
+                   box-shadow: 0 0 0 1px rgba(0, 30, 50, .22), inset 0 0 0 1px rgba(0, 30, 50, .18); transition: border-color .15s, background .15s; }
+  .stick i { width: 48px; height: 48px; left: -24px; top: -24px; background: rgba(255, 255, 255, .78); box-shadow: 0 1px 8px rgba(0, 30, 50, .3); transition: background .15s, box-shadow .15s; }
+  .stick.fast::before { border-color: #fff; background: rgba(3, 44, 68, .34); }
+  .stick.fast i { background: #fff; box-shadow: 0 0 16px rgba(255, 255, 255, .6); }
 </style>
 </head>
 <body>
@@ -121,7 +156,11 @@
     try { localStorage.setItem(KEY, "1"); } catch (e) {}
     var el = document.createElement("div");
     el.setAttribute("role", "status");
-    el.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:2147483647;display:flex;align-items:center;gap:10px;" +
+    // on a touch screen the bottom corners belong to the thumbs: the note goes top middle instead
+    var where = document.documentElement.classList.contains("touch")
+      ? "left:0;right:0;margin:0 auto;width:max-content;max-width:calc(100vw - 32px);top:calc(12px + env(safe-area-inset-top));"
+      : "right:16px;bottom:16px;";
+    el.style.cssText = "position:fixed;" + where + "z-index:2147483647;display:flex;align-items:center;gap:10px;" +
       "padding:10px 12px 10px 14px;border-radius:12px;background:rgba(20,20,24,.82);color:#fff;" +
       "font:500 13px/1.3 system-ui,-apple-system,Segoe UI,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.25);" +
       "backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);opacity:0;transform:translateY(10px);transition:opacity .4s,transform .4s;";

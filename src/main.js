@@ -14,11 +14,12 @@ import { createAnemones } from './world/anemone.js';
 import { createSchools } from './life/schools.js';
 import { createTurtle } from './life/turtle.js';
 import { createIndividuals } from './life/individuals.js';
+import { createSenses } from './life/senses.js';
 import { createMarineSnow, createParticlePool } from './fx/particles.js';
 import { createIsland } from './world/island.js';
 import { waveHeight } from './world/waves.js';
 import { CAMERAS } from './world/cameras.js';
-import { createSwimmer } from './play/swimmer.js';
+import { createSwimmer, coralHeights } from './play/swimmer.js';
 import { createBreach } from './play/breach.js';
 import { createLiveAudio } from './audio/live.js';
 import { createHud } from './ui/hud.js';
@@ -73,7 +74,10 @@ async function main() {
   const anemones = createAnemones();
   scene.add(anemones.mesh);
 
-  const schools = createSchools({ renderer, scale: quality.school });
+  // what the fish know about you, the turtle and the surface: shared by every animal
+  const senses = createSenses();
+
+  const schools = createSchools({ renderer, scale: quality.school, senses });
   scene.add(schools.group);
   systems.push(schools);
 
@@ -81,7 +85,9 @@ async function main() {
   scene.add(turtle.root);
   systems.push(turtle);
 
-  const fishes = createIndividuals({ anemoneHomes: anemones.homes, colonies: reef.placed });
+  // the tops of the corals, for everything that has to pass over them: you and the fish
+  const coralTop = coralHeights(reef.placed);
+  const fishes = createIndividuals({ anemoneHomes: anemones.homes, colonies: reef.placed, senses, coralTop });
   scene.add(fishes.group);
   systems.push(fishes);
 
@@ -89,7 +95,7 @@ async function main() {
   const particles = createParticlePool();
   scene.add(particles.sprite);
   systems.push(particles);
-  fishes.onBite((at) => particles.crumbs(at, 16));
+  fishes.onBite((at) => { particles.crumbs(at, 16); schools.feed(at); });
 
   const island = createIsland();
   scene.add(island.group);
@@ -104,7 +110,8 @@ async function main() {
     show: FLAGS.show,
   });
 
-  const swimmer = createSwimmer({ camera, element: canvas, colonies: reef.placed });
+  const swimmer = createSwimmer({ camera, element: canvas, coralTop });
+  senses.listen(swimmer);
   const breach = createBreach({ swimmer, particles, post, renderer, camera, world });
   const audio = createLiveAudio({ swimmer, camera, fishes });
   if (FLAGS.hud) createHud({ swimmer, audio });
@@ -120,6 +127,8 @@ async function main() {
     camera.updateProjectionMatrix();
   };
   addEventListener('resize', resize);
+  // some phones report the old size on the turn itself; measure again once it has settled
+  screen.orientation?.addEventListener?.('change', () => setTimeout(resize, 250));
   resize();
 
   swimmer.setPose(CAMERAS.hero.position, CAMERAS.hero.target);
@@ -138,6 +147,7 @@ async function main() {
     uniforms.time.value = world.time;
     // you move first: the fish, the turtle and the culling all react to where you are
     swimmer.update(dt, world.time, baseFov);
+    senses.update(dt, world.time, camera, swimmer, turtle);
     for (const s of systems) s.update(dt, world.time, camera);
     breach.update(dt, world.time);
     audio.update(dt, world.time);
@@ -173,6 +183,7 @@ async function main() {
   // Hooks for the recorder and the test scripts.
   window.__reef = {
     renderer, scene, camera, world, post, swimmer, turtle, fishes, schools, particles, anemones,
+    reef, lights, caustics, surface, island, systems, senses, audio, quality: qualityName,
     freeze() { world.frozen = true; },
     advance(dt) { tick(dt); },
     setView(position, target) {

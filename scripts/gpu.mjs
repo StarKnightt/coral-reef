@@ -3,9 +3,18 @@ import { chromium } from 'playwright';
 
 const SOFTWARE = /swiftshader|llvmpipe|software|basic render|warp/i;
 
+// Windows goes through D3D11; Linux needs Vulkan switched on by hand for WebGPU. macOS works as it comes.
+const PLATFORM_ARGS = {
+  win32: ['--use-angle=d3d11', '--use-gl=angle'],
+  linux: ['--use-angle=vulkan', '--enable-features=Vulkan'],
+}[process.platform] ?? [];
+
+// REEF_UNCAPPED=1 lets frames run faster than the display, so perf.mjs measures the real cost of a frame
+const UNCAPPED = process.env.REEF_UNCAPPED ? ['--disable-gpu-vsync', '--disable-frame-rate-limit'] : [];
+
 export const GPU_ARGS = [
-  '--use-angle=d3d11',
-  '--use-gl=angle',
+  ...PLATFORM_ARGS,
+  ...UNCAPPED,
   '--enable-gpu',
   '--enable-gpu-rasterization',
   '--ignore-gpu-blocklist',
@@ -37,15 +46,17 @@ process.on('unhandledRejection', (e) => bye(1, e));
  * Full Chromium in new headless mode (the headless shell has no WebGPU). Playwright's default
  * --enable-unsafe-swiftshader is removed so a CPU fallback can never be silent.
  */
-export async function launch({ headed = false, width = 1920, height = 1080, dpr = 1, timeout = 600000 } = {}) {
+export async function launch({ headed = false, width = 1920, height = 1080, dpr = 1, timeout = 600000, mobile = false, autoplay = true } = {}) {
   setTimeout(() => bye(1, `watchdog: ${timeout} ms`), timeout).unref();
   browser = await chromium.launch({
     headless: !headed,
     channel: 'chromium',
-    args: GPU_ARGS,
+    // autoplay: false keeps the browser's own rule that sound waits for a gesture, for tests of that rule
+    args: autoplay ? GPU_ARGS : GPU_ARGS.filter((a) => !a.startsWith('--autoplay-policy')),
     ignoreDefaultArgs: ['--enable-unsafe-swiftshader'],
   });
-  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: dpr });
+  // mobile: an emulated phone (touch screen, mobile viewport rules), as scripts/touch.mjs uses
+  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: dpr, ...(mobile ? { isMobile: true, hasTouch: true } : {}) });
   const page = await context.newPage();
   return { browser, context, page };
 }

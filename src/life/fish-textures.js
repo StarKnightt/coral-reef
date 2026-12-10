@@ -1,10 +1,11 @@
 // Each species painted once, side view, on a canvas: x = -0.5 (tail) .. 0.5 (nose), y = -0.5 .. 0.5.
 import * as THREE from 'three/webgpu';
 import { rng } from '../core/noise.js';
+import { SHAPES, eyeSpot } from './fish-geometry.js';
 
 const S = 512;
 
-function paint(draw) {
+function paint(draw, shape) {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = S;
   const g = canvas.getContext('2d');
@@ -14,6 +15,7 @@ function paint(draw) {
   g.lineCap = 'round';
   g.lineJoin = 'round';
   draw(g, rng(42));
+  finish(g, rng(7), shape);
   const t = new THREE.CanvasTexture(canvas);
   t.colorSpace = THREE.SRGBColorSpace;
   t.anisotropy = 8;
@@ -62,19 +64,70 @@ function disc(g, x, y, r, color) {
   g.fill();
 }
 
-function eye(g, x, y, r, iris = '#e8b23c') {
-  disc(g, x, y, r * 1.12, 'rgba(0,0,0,0.35)');
-  disc(g, x, y, r, iris);
-  disc(g, x + r * 0.08, y, r * 0.62, '#0b0d12');
-  disc(g, x + r * 0.28, y + r * 0.26, r * 0.17, '#ffffff');
+/** Paints with soft edges: pigment in skin has no outlines. */
+function soft(g, px, draw) {
+  g.save();
+  g.filter = `blur(${px}px)`;
+  draw();
+  g.restore();
+}
+
+/** The painters name an eye; where it goes is the model's business (see finish). */
+function eye() {}
+
+/**
+ * What every fish has, whatever its colours: a darker back and a paler belly, the edge of the gill cover,
+ * a mouth, a lateral line, the grain of living skin, and the socket the eye sits in.
+ */
+function finish(g, r, shape) {
+  const spec = SHAPES[shape];
+  const high = Math.max(...spec.top.map((p) => p[1])), low = Math.min(...spec.bottom.map((p) => p[1]));
+  // countershading: seen from the side a fish is lit from above, and coloured to cancel it
+  const shade = g.createLinearGradient(0, high, 0, low);
+  shade.addColorStop(0, 'rgba(6,16,34,0.30)');
+  shade.addColorStop(0.3, 'rgba(6,16,34,0.06)');
+  shade.addColorStop(0.62, 'rgba(255,255,255,0)');
+  shade.addColorStop(1, 'rgba(255,255,255,0.22)');
+  g.fillStyle = shade;
+  g.fillRect(-0.6, -0.6, 1.2, 1.2);
+  // grain
+  for (let i = 0; i < 2600; i++) {
+    const x = r() * 0.86 - 0.36, y = low + r() * (high - low);
+    disc(g, x, y, 0.0016 + r() * 0.003, r() < 0.5 ? 'rgba(255,255,255,0.07)' : 'rgba(0,10,25,0.07)');
+  }
+  const e = eyeSpot(spec);
+  const tall = high - low;
+  const bony = shape !== 'shark'; // a shark has slits, painted by its own painter
+  // gill cover: a soft crescent behind the eye
+  const gx = e.x - e.r * 2.3 - tall * 0.16;
+  g.save();
+  g.globalAlpha = bony ? 0.2 : 0;
+  stroke(g, [[gx + tall * 0.05, e.y + tall * 0.2], [gx - tall * 0.1, e.y - tall * 0.08, gx + tall * 0.07, low + tall * 0.2]], '#04101c', 0.011);
+  g.globalAlpha = bony ? 0.14 : 0;
+  stroke(g, [[gx + tall * 0.07, e.y + tall * 0.2], [gx - tall * 0.075, e.y - tall * 0.08, gx + tall * 0.09, low + tall * 0.2]], '#ffffff', 0.006);
+  // lateral line, arched over the flank
+  g.globalAlpha = 0.13;
+  stroke(g, [[gx, e.y + tall * 0.1], [0.0, e.y + tall * 0.2, -0.3, (spec.top.at(-1)[1] + spec.bottom.at(-1)[1]) / 2 + 0.006]], '#04101c', 0.005);
+  // mouth
+  g.globalAlpha = 0.5;
+  const my = (spec.top[0][1] + spec.bottom[0][1]) / 2;
+  // a shark's mouth is slung underneath, well back from the snout
+  if (bony) stroke(g, [[0.497, my], [0.47, my - 0.004, 0.455, my - 0.016]], '#1a0e10', 0.006);
+  else stroke(g, [[0.46, my - 0.03], [0.43, my - 0.034, 0.4, my - 0.05]], '#1a0e10', 0.005);
+  g.restore();
+  // socket, then an eye for when the model's own is too small to see
+  disc(g, e.x, e.y, e.r * 1.06, 'rgba(0,6,14,0.5)');
+  disc(g, e.x, e.y, e.r * 0.9, '#8d8a7c');
+  disc(g, e.x, e.y, e.r * 0.56, '#07090d');
 }
 
 /** Overlapping scale edges, faint. */
 function scales(g, r, color, size = 0.028, alpha = 0.22) {
   g.save();
-  g.globalAlpha = alpha;
+  // faint: the relief of the scales is in the material, this is only the pigment along their edges
+  g.globalAlpha = alpha * 0.42;
   g.strokeStyle = color;
-  g.lineWidth = size * 0.17;
+  g.lineWidth = size * 0.13;
   let row = 0;
   for (let y = -0.3; y < 0.3; y += size * 0.82, row++) {
     for (let x = -0.36; x < 0.3; x += size) {
@@ -95,6 +148,35 @@ function rays(g, x0, y0, x1, y1a, y1b, color, n = 11, alpha = 0.3) {
 }
 
 const PAINTERS = {
+  shark: (g) => {
+    // blacktip reef shark: sandy grey-brown above, white below, with a pale band running back along the flank
+    shaded(g, [[0, '#7a705c'], [0.36, '#9a8e76'], [0.5, '#b9ae96'], [0.6, '#ece8dc'], [1, '#f6f4ec']], 0.095, -0.085);
+    // fins take the colour of the back
+    poly(g, [[0.16, 0.085], [-0.1, 0.085], [-0.1, 0.24], [0.16, 0.24]], '#8f846e');
+    poly(g, [[-0.18, 0.04], [-0.3, 0.04], [-0.3, 0.1], [-0.18, 0.1]], '#8f846e');
+    poly(g, [[0.24, -0.04], [-0.14, -0.05], [-0.14, -0.16], [0.24, -0.16]], '#a59a82');
+    poly(g, [[-0.33, 0.03], [-0.66, 0.3], [-0.66, -0.2], [-0.33, -0.03]], '#8f846e');
+    soft(g, 6, () => stroke(g, [[0.1, -0.012], [-0.1, 0.004, -0.3, 0.004]], 'rgba(236,232,220,0.8)', 0.02));
+    // the first dorsal: black tip over a white band
+    soft(g, 2.5, () => {
+      poly(g, [[0.06, 0.175], [-0.12, 0.185], [-0.12, 0.15], [0.06, 0.14]], '#efece2');
+      poly(g, [[0.06, 0.26], [-0.14, 0.26], [-0.14, 0.186], [0.06, 0.176]], '#121212');
+    });
+    // black lower tail lobe and trailing edge of the upper one, black-tipped pectorals
+    soft(g, 2.5, () => {
+      poly(g, [[-0.44, -0.04], [-0.56, -0.05], [-0.56, -0.14], [-0.46, -0.13]], '#121212');
+      stroke(g, [[-0.47, 0.02], [-0.5, 0.1, -0.61, 0.21]], '#121212', 0.022);
+      poly(g, [[-0.54, 0.16], [-0.64, 0.16], [-0.64, 0.24], [-0.56, 0.24]], '#121212');
+      poly(g, [[0.07, -0.118], [-0.06, -0.112], [-0.06, -0.17], [0.07, -0.17]], '#1a1a1a');
+      poly(g, [[-0.25, 0.072], [-0.3, 0.072], [-0.3, 0.1], [-0.25, 0.1]], '#1a1a1a');
+    });
+    // gill slits
+    g.save();
+    g.globalAlpha = 0.45;
+    for (let i = 0; i < 5; i++) stroke(g, [[0.305 - i * 0.017, 0.022], [0.298 - i * 0.017, -0.03]], '#2a2820', 0.004);
+    g.restore();
+    eye(g);
+  },
   anthias: (g, r) => {
     shaded(g, [[0, '#e8481c'], [0.45, '#ff7a22'], [0.75, '#ffa04a'], [1, '#ffc58a']], 0.14, -0.12);
     scales(g, r, '#ffd9a0', 0.03, 0.5);
@@ -129,13 +211,26 @@ const PAINTERS = {
     eye(g, 0.37, 0.045, 0.034, '#ffe27a');
   },
   sergeant: (g, r) => {
-    shaded(g, [[0, '#d8c92c'], [0.3, '#e9eab4'], [0.6, '#e6f1ef'], [1, '#b9d3da']], 0.2, -0.18);
-    scales(g, r, '#9ab8c0', 0.034, 0.35);
-    for (const x of [0.26, 0.13, 0.0, -0.13, -0.25]) {
-      poly(g, [[x + 0.024, 0.34], [x - 0.032, 0.34], [x - 0.052, -0.1], [x - 0.028, -0.34], [x - 0.004, -0.1]], '#14181f');
+    // silver with a blue cast, yellow only along the back, five dusky bars that fade toward the belly
+    shaded(g, [[0, '#8fa6c4'], [0.3, '#cfdbe0'], [0.6, '#e3ecec'], [1, '#c6d6dc']], 0.2, -0.18);
+    soft(g, 14, () => {
+      g.beginPath();
+      g.ellipse(-0.02, 0.17, 0.27, 0.1, 0, 0, Math.PI * 2);
+      g.fillStyle = 'rgba(244,204,18,0.95)';
+      g.fill();
+    });
+    scales(g, r, '#5c7890', 0.03, 0.32);
+    for (const [x, w] of [[0.245, 0.03], [0.125, 0.034], [0.0, 0.036], [-0.125, 0.034], [-0.24, 0.028]]) {
+      const bar = g.createLinearGradient(0, 0.26, 0, -0.2);
+      bar.addColorStop(0, 'rgba(26,28,58,0.96)');
+      bar.addColorStop(0.7, 'rgba(48,52,92,0.82)');
+      bar.addColorStop(1, 'rgba(70,80,120,0)');
+      soft(g, 3.5, () => poly(g, [[x + w * 0.5, 0.34], [x - w * 0.7, 0.34], [x - w * 1.0, 0.0, x - w * 0.3, -0.2], [x - w * 0.1, -0.2], [x + w * 0.1, 0.0, x + w * 0.5, 0.34]], bar));
     }
-    rays(g, -0.3, 0, -0.52, 0.19, -0.19, '#6b7f86', 9, 0.5);
-    eye(g, 0.38, 0.04, 0.034, '#c9d2d4');
+    // dusky fins with pale rays
+    soft(g, 5, () => poly(g, [[-0.37, 0.05], [-0.6, 0.2], [-0.6, -0.2], [-0.37, -0.05]], 'rgba(120,128,150,0.9)'));
+    rays(g, -0.3, 0, -0.56, 0.19, -0.19, '#dfe6ea', 11, 0.5);
+    eye(g);
   },
   clownfish: (g, r) => {
     shaded(g, [[0, '#d9540a'], [0.35, '#f76d0e'], [0.7, '#ff8a1e'], [1, '#ffa83e']], 0.2, -0.18);
@@ -201,27 +296,49 @@ const PAINTERS = {
     poly(g, [[0.06, -0.2], [-0.12, -0.19, -0.3, -0.07], [-0.3, -0.2], [0.0, -0.32]], '#f2f5fa');
     poly(g, [[-0.33, 0.03], [-0.58, 0.17], [-0.58, -0.17], [-0.33, -0.03]], '#eef3fb');
     stroke(g, [[-0.5, 0.13], [-0.55, 0.0, -0.5, -0.13]], '#0b0e1a', 0.03);
-    stroke(g, [[-0.27, 0.0], [-0.34, 0.0]], '#ffd91e', 0.02);
+    poly(g, [[-0.22, 0.05], [-0.36, 0.038], [-0.36, -0.038], [-0.22, -0.04]], '#ffd91e');
+    stroke(g, [[0.2, 0.325], [-0.02, 0.338, -0.29, 0.172]], '#f6f8fb', 0.01);
+    poly(g, [[0.2, -0.045], [0.1, -0.05, 0.075, -0.1], [0.165, -0.09]], '#ffcf1e');
     eye(g, 0.37, 0.058, 0.032, '#28303c');
   },
   butterfly: (g, r) => {
-    shaded(g, [[0, '#f7c800'], [0.5, '#ffe01a'], [1, '#ffec6a']], 0.27, -0.25);
+    // threadfin butterflyfish: pearl white in front, turning to yellow behind, with two sets of fine dark
+    // lines that meet at a right angle, a black bar through the eye and a spot at the back of the top fin
+    const body = g.createLinearGradient(0.36, 0.1, -0.34, -0.02);
+    body.addColorStop(0, '#f4f1e6');
+    body.addColorStop(0.42, '#f2efe2');
+    body.addColorStop(0.66, '#f9dc46');
+    body.addColorStop(1, '#ffc808');
+    fill(g, body);
+    // yellow top and bottom fins toward the tail
+    const fins = g.createLinearGradient(0.1, 0, -0.34, 0);
+    fins.addColorStop(0, 'rgba(255,205,10,0)');
+    fins.addColorStop(0.5, 'rgba(255,205,10,0.95)');
+    fins.addColorStop(1, 'rgba(255,196,0,1)');
+    g.fillStyle = fins;
+    g.fillRect(-0.4, 0.17, 0.55, 0.2);
+    g.fillRect(-0.4, -0.36, 0.5, 0.19);
     g.save();
-    g.globalAlpha = 0.4;
-    for (let i = -6; i < 7; i++) stroke(g, [[-0.3, i * 0.055 - 0.1], [0.25, i * 0.055 + 0.12]], '#b07c00', 0.006);
+    g.globalAlpha = 0.62;
+    // rising toward the back on the upper front, falling toward the tail below and behind
+    for (let i = 0; i < 7; i++) stroke(g, [[0.27 - i * 0.012, -0.02 + i * 0.04], [0.02 - i * 0.03, 0.2 + i * 0.012]], '#4a4436', 0.007);
+    for (let i = 0; i < 9; i++) stroke(g, [[0.24 - i * 0.052, -0.05 + i * 0.03], [0.1 - i * 0.052, -0.21 + i * 0.012]], '#5a4a26', 0.007);
     g.restore();
-    poly(g, [[0.36, 0.17], [0.29, 0.18], [0.255, 0.0, 0.285, -0.2], [0.345, -0.17], [0.33, 0.0, 0.36, 0.17]], '#141008');
-    stroke(g, [[0.372, 0.16], [0.342, 0.0, 0.358, -0.16]], '#fdfbf2', 0.016);
-    poly(g, [[0.52, 0.06], [0.38, 0.1], [0.38, -0.14], [0.52, -0.07]], '#f4f2e6');
-    disc(g, -0.19, 0.165, 0.045, '#141008');
-    stroke(g, [[-0.3, 0.12], [-0.34, 0.0, -0.3, -0.12]], '#141008', 0.02);
-    poly(g, [[-0.33, 0.06], [-0.56, 0.12], [-0.56, -0.12], [-0.33, -0.06]], '#ffd000');
-    eye(g, 0.325, 0.03, 0.03, '#3a2c10');
+    // eye bar: wide below the eye, a thread above it
+    poly(g, [[0.36, 0.2], [0.325, 0.2], [0.3, 0.04, 0.27, -0.14], [0.335, -0.15], [0.35, 0.02, 0.36, 0.2]], '#15110a');
+    stroke(g, [[0.372, 0.16], [0.352, 0.0, 0.345, -0.13]], '#fbf8ee', 0.01);
+    disc(g, -0.17, 0.2, 0.04, '#15110a');
+    // tail: yellow, a dark line and a clear margin
+    poly(g, [[-0.33, 0.06], [-0.6, 0.14], [-0.6, -0.14], [-0.33, -0.06]], '#ffcf10');
+    stroke(g, [[-0.47, 0.11], [-0.49, 0.0, -0.47, -0.11]], '#3a2c10', 0.012);
+    poly(g, [[-0.5, 0.14], [-0.6, 0.15], [-0.6, -0.15], [-0.5, -0.14]], 'rgba(238,236,222,0.92)');
+    stroke(g, [[-0.3, 0.1], [-0.33, 0.0, -0.3, -0.1]], '#e8a400', 0.014);
+    eye(g);
   },
 };
 
 const cache = new Map();
 export function fishTexture(species) {
-  if (!cache.has(species)) cache.set(species, paint(PAINTERS[species]));
+  if (!cache.has(species)) cache.set(species, paint(PAINTERS[species], species === 'powderblue' ? 'bluetang' : species));
   return cache.get(species);
 }

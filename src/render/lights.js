@@ -1,7 +1,7 @@
 // One sun and one fill. The sun carries the caustics and casts shadows in a box that follows the swimmer;
 // the fill is the light of the water above and the bounce off white sand below.
 import * as THREE from 'three/webgpu';
-import { SUN_DIR } from '../core/config.js';
+import { SUN_DIR, SHADOW_LAYER } from '../core/config.js';
 import { SUN_DIR_WATER, sunColorNode } from './optics.js';
 
 export function createLights(scene, { shadowSize = 2048 } = {}) {
@@ -19,6 +19,8 @@ export function createLights(scene, { shadowSize = 2048 } = {}) {
   sun.shadow.normalBias = 0.025;
   sun.shadow.radius = 2.5;
   // the reef stands still: the shadow map is redrawn every other frame, and at once when its box moves
+  // layer 1 holds stand-ins that exist only to cast shadows (see SHADOW_LAYER in core/config.js)
+  sun.shadow.camera.layers.enable(SHADOW_LAYER);
   sun.shadow.autoUpdate = false;
   sun.shadow.needsUpdate = true;
   scene.add(sun, sun.target);

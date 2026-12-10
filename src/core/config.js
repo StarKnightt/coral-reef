@@ -19,7 +19,14 @@ export const SUN_DIR = new THREE.Vector3(0.44, 0.87, 0.2).normalize();
 
 export const WATER_LEVEL = 0;
 
-/** Phones and weak GPUs get smaller shadows, fewer beam steps and particles. Never a lower resolution than 1x. */
+/** Objects on this layer are drawn into the sun's shadow map and nowhere else. */
+export const SHADOW_LAYER = 1;
+
+/**
+ * Phones and weak GPUs get smaller shadows, fewer beam steps and particles, and a smaller pixel budget: a phone
+ * held sideways (844x390 at 3x) draws at about 1.7x, 0.9 megapixels, not the 2x and 1.3 megapixels a 1600x900
+ * budget allowed. Never a lower resolution than 1x.
+ */
 export function pickQuality() {
   if (FLAGS.quality === 'low') return 'low';
   if (FLAGS.quality === 'high') return 'high';
@@ -29,5 +36,5 @@ export function pickQuality() {
 
 export const QUALITY = {
   high: { shadow: 2048, beamSteps: 28, snow: 5000, school: 1, causticSize: 1024, maxPixels: 2560 * 1440, lodNear: 10, lodMid: 24, density: 1, msaa: 4 },
-  low: { shadow: 1024, beamSteps: 14, snow: 1800, school: 0.55, causticSize: 512, maxPixels: 1600 * 900, lodNear: 6, lodMid: 15, density: 0.6, msaa: 4 },
+  low: { shadow: 1024, beamSteps: 14, snow: 1800, school: 0.55, causticSize: 512, maxPixels: 1280 * 720, lodNear: 6, lodMid: 15, density: 0.6, msaa: 4 },
 };

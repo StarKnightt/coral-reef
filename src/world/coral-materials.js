@@ -6,7 +6,7 @@ import {
   mix, smoothstep, sin, cos, normalize, abs, pow, dot, faceDirection, max, sign, normalWorld, cameraPosition,
 } from 'three/tsl';
 import { uniforms } from '../render/optics.js';
-import { detailTexture, triplanarDetail, detailNormal, toViewNormal } from '../render/surface-detail.js';
+import { detailTexture, reefDetailTexture, triplanarDetail, detailNormal, toViewNormal } from '../render/surface-detail.js';
 import { makeMazeSlopeTexture } from '../render/textures.js';
 import { fanLace } from './corals.js';
 
@@ -52,7 +52,7 @@ function brain(mazeSlopes) {
   const ridge = () => {
     const w = weights();
     const q = wp.mul(SCALE);
-    const t = detailTexture();
+    const t = reefDetailTexture();
     const v = texture(t, q.zy).r.mul(w.x).add(texture(t, q.xz).r.mul(w.y)).add(texture(t, q.xy).r.mul(w.z));
     return smoothstep(0.03, 0.3, v);
   };
