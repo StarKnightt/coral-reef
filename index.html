@@ -188,5 +188,28 @@
   }, 3000);
 })();
 </script>
+<!-- credits-line: who made it and where the code is. On the loading screen and until somebody dives in, never while playing or recording -->
+<style>
+#credits-line { position: fixed; left: calc(22px + env(safe-area-inset-left)); top: calc(18px + env(safe-area-inset-top)); z-index: 2147483000; display: flex; gap: 20px; white-space: nowrap; font: 400 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #fff; text-shadow: 0 1px 3px rgba(0, 38, 66, .75), 0 0 12px rgba(0, 38, 66, .6); opacity: 0; visibility: hidden; transition: opacity .4s, visibility 0s .4s; }
+#credits-line.on { opacity: 0.95; visibility: visible; transition: opacity .4s; }
+#credits-line a { color: inherit; text-decoration: none; padding: 6px 0 3px; border-bottom: 1px solid transparent; cursor: pointer; pointer-events: auto; }
+#credits-line a:hover, #credits-line a:focus-visible { border-color: currentColor; outline: 0; }
+</style>
+<script>
+(function () {
+  var q = new URLSearchParams(location.search);
+  if (q.get("hud") === "0" || q.has("record") || q.has("nostar") || q.has("cam") || q.has("debug")) return;
+  // true until somebody dives in: the reef is loading, or the picture still waits for the first click or key
+  function calm() { var r = window.__reef; return !r || !document.body.classList.contains("ready") || r.swimmer.held; }
+  var el = document.createElement("div"); el.id = "credits-line";
+  [["made by prasenx", "https://x.com/prasenx"], ["code on github", "https://github.com/StarKnightt/coral-reef"]].forEach(function (l) {
+    var a = document.createElement("a"); a.textContent = l[0]; a.href = l[1]; a.target = "_blank"; a.rel = "noopener"; el.appendChild(a);
+  });
+  // a click or Enter on the links stays with them, it never starts the game under them; every other key goes to the game
+  ["pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend", "click", "keydown", "keyup"].forEach(function (t) { el.addEventListener(t, function (e) { if (!e.key || e.key === "Enter") e.stopPropagation(); if (t === "click" && e.detail) e.target.blur(); }); });
+  document.body.appendChild(el);
+  setInterval(function () { el.classList.toggle("on", calm()); }, 150);
+})();
+</script>
 </body>
 </html>
